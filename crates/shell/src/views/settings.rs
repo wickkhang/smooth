@@ -494,6 +494,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "custom.spotify_lyrics",
             "custom.music_apps_only",
             "custom.lyric_offset_ms",
+            "custom.eq_spotify_only",
             "custom.eq_delay_ms",
             "custom.liquid_glass",
             "custom.liquid_glass_sheen",
@@ -1514,6 +1515,12 @@ fn custom(l: &mut List) {
             l.ui.right(&label, rect(q.right() - 62.0, q.y, 62.0, q.h), 12.5, 400, color);
         }
     }
+    l.toggle(
+        "Spotify-only equalizer",
+        "Capture audio levels exclusively from Spotify instead of system-wide output",
+        cfg.custom.eq_spotify_only,
+        |c| c.custom.eq_spotify_only ^= true,
+    );
     if let Some(q) = l.row("Equalizer delay", "Smoothing time for music bars (lower is snappier)", 230.0) {
         let ms = cfg.custom.eq_delay_ms.clamp(0, 120);
         let slider = rect(q.right() - 198.0, q.cy() - 14.0, 132.0, 28.0);

@@ -1101,6 +1101,7 @@ pub struct Custom {
     // 3. Music & Lyrics
     pub spotify_lyrics: bool,
     pub music_apps_only: bool,
+    pub eq_spotify_only: bool,
     pub lyric_offset_ms: i32,
     pub eq_delay_ms: i32,
     // 4. Visual & Glass
@@ -1364,6 +1365,7 @@ impl Default for Custom {
             clip_direct_paste: true,
             spotify_lyrics: true,
             music_apps_only: true,
+            eq_spotify_only: true,
             lyric_offset_ms: 0,
             eq_delay_ms: 25,
             liquid_glass: true,

@@ -1340,15 +1340,46 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             f.gap(10.0);
             let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
             let shown = w.clamp(60.0, 210.0);
-            let Some(keys) = st.keys.filter(|k| k.monitor == ctx.monitor && st.cfg.pill.keys) else {
-                // custom: spotify_lyrics
-                if smooth_core::lyrics::is_spotify(&t.app) && st.lyric.interlude && st.lyric.text.is_none() && st.lyric.prev.is_none() {
-                    // Mid-song instrumental break: expand the live equalizer to keep exact pill width.
-                    f.gap(2.0);
-                    f.add(LYRIC_WIDTH + 40.0, |ui, r| ui.out.wave = Some((r.center(LYRIC_WIDTH + 40.0, 26.0), music_color(st))));
-                    f.gap(14.0);
-                    return;
+            if let Some(keys) = st.keys.filter(|k| k.monitor == ctx.monitor && st.cfg.pill.keys) {
+                // The keys take the place of the wave, and what else they need from the title. If too little is left of that, all of it.
+                let room = keys.width - COVER;
+                let left = room - 3.0 * KEY - 14.0;
+                let step = if left >= 84.0 {
+                    f.add(left, |ui, r| song(ui, st, t, r));
+                    f.gap(6.0);
+                    KEY
+                } else {
+                    let step = ((room - 8.0) / 3.0).clamp(KEY, KEY + 10.0);
+                    f.gap(((room - 8.0 - 3.0 * step) / 2.0).max(0.0));
+                    step
+                };
+                let play = if t.playing { (g::PAUSE, tr("Pause")) } else { (g::PLAY, tr("Play")) };
+                let mut all = [(t.can_prev, g::PREV, tr("Previous"), Cmd::Prev), (true, play.0, play.1, Cmd::Toggle), (t.can_next, g::NEXT, tr("Next"), Cmd::Next)];
+                if st.rtl {
+                    // A song runs from left to right in every language.
+                    all.reverse();
                 }
+                for (can, glyph, label, cmd) in all {
+                    f.add(step, |ui, r| {
+                        let r = r.center(30.0, 30.0);
+                        if can {
+                            ui.icon_button(r, glyph, label, Act::Media(cmd));
+                        } else {
+                            // It keeps its place, so that the others keep theirs.
+                            ui.p.icon(glyph, r, 15.0, c.faint);
+                            ui.spot(r, label, 0.0, Act::None).glow = None;
+                        }
+                    });
+                }
+                f.x = keys.width;
+            } else if smooth_core::lyrics::is_spotify(&t.app) && st.lyric.interlude && st.lyric.text.is_none() && st.lyric.prev.is_none() {
+                // Mid-song instrumental break: expand the live equalizer to keep exact pill width.
+                // No early `return;` here so Dynamic Island (`merged`) keeps its click spots & compact status.
+                f.gap(2.0);
+                f.add(LYRIC_WIDTH + 40.0, |ui, r| ui.out.wave = Some((r.center(LYRIC_WIDTH + 40.0, 26.0), music_color(st))));
+                f.gap(14.0);
+            } else {
+                // custom: spotify_lyrics
                 if smooth_core::lyrics::is_spotify(&t.app) && (st.lyric.text.is_some() || st.lyric.prev.is_some() || st.lyric.past_intro) {
                     let accent = music_color(st);
                     f.add(LYRIC_WIDTH, |ui, r| draw_lyric(ui, r, &st.lyric, accent, c));
@@ -1360,39 +1391,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 f.gap(14.0);
                 f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
                 f.gap(16.0);
-                return;
-            };
-            // The keys take the place of the wave, and what else they need from the title. If too little is left of that, all of it.
-            let room = keys.width - COVER;
-            let left = room - 3.0 * KEY - 14.0;
-            let step = if left >= 84.0 {
-                f.add(left, |ui, r| song(ui, st, t, r));
-                f.gap(6.0);
-                KEY
-            } else {
-                let step = ((room - 8.0) / 3.0).clamp(KEY, KEY + 10.0);
-                f.gap(((room - 8.0 - 3.0 * step) / 2.0).max(0.0));
-                step
-            };
-            let play = if t.playing { (g::PAUSE, tr("Pause")) } else { (g::PLAY, tr("Play")) };
-            let mut all = [(t.can_prev, g::PREV, tr("Previous"), Cmd::Prev), (true, play.0, play.1, Cmd::Toggle), (t.can_next, g::NEXT, tr("Next"), Cmd::Next)];
-            if st.rtl {
-                // A song runs from left to right in every language.
-                all.reverse();
             }
-            for (can, glyph, label, cmd) in all {
-                f.add(step, |ui, r| {
-                    let r = r.center(30.0, 30.0);
-                    if can {
-                        ui.icon_button(r, glyph, label, Act::Media(cmd));
-                    } else {
-                        // It keeps its place, so that the others keep theirs.
-                        ui.p.icon(glyph, r, 15.0, c.faint);
-                        ui.spot(r, label, 0.0, Act::None).glow = None;
-                    }
-                });
-            }
-            f.x = keys.width;
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };

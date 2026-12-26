@@ -908,6 +908,7 @@ impl App {
         if player != self.listening {
             self.listening = player.clone();
             if let Some(app) = player {
+                os::audio::set_spotify_only(self.st.cfg.custom.eq_spotify_only); // custom: spotify_eq
                 audio::listen(app, self.link.post(Msg::Levels));
             } else {
                 audio::stop_listening();
@@ -3665,6 +3666,10 @@ impl App {
         }
         if was.custom.liquid_glass != now.custom.liquid_glass {
             self.after(Tick::Restyle, 0);
+        }
+        // custom: spotify_eq
+        if was.custom.eq_spotify_only != now.custom.eq_spotify_only {
+            os::audio::set_spotify_only(now.custom.eq_spotify_only);
         }
         if was.custom.liquid_glass_sheen != now.custom.liquid_glass_sheen && !now.custom.liquid_glass_sheen {
             for s in &self.screens {

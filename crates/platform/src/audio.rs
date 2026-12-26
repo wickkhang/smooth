@@ -3,8 +3,8 @@
 use crate::util::{process_path, take};
 use crate::Post;
 use smooth_core::hush::{out, Hush};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender};
 use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
@@ -433,6 +433,91 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
 }
 pub const BANDS: usize = 5;
 static LISTENING: AtomicU32 = AtomicU32::new(0);
+// custom: spotify_eq
+static SPOTIFY_ONLY: AtomicBool = AtomicBool::new(true);
+
+// custom: spotify_eq
+pub fn set_spotify_only(on: bool) {
+    SPOTIFY_ONLY.store(on, Relaxed);
+}
+
+// custom: spotify_eq
+fn find_spotify_root_pid() -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut pids = Vec::new();
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("Spotify.exe") {
+                    pids.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        // Prefer root Spotify.exe whose parent is not another Spotify.exe so INCLUDE_TARGET_PROCESS_TREE covers all workers.
+        pids.iter()
+            .find(|(_, ppid)| !pids.iter().any(|(pid, _)| *pid == *ppid))
+            .or_else(|| pids.first())
+            .map(|(pid, _)| *pid)
+    }
+}
+
+// custom: spotify_eq
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct ActivateHandler(SyncSender<Result<IAudioClient>>);
+
+impl IAgileObject_Impl for ActivateHandler_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ActivateHandler_Impl {
+    fn ActivateCompleted(&self, op: windows::core::Ref<'_, IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        let res = (|| -> Result<IAudioClient> {
+            let op = op.ok()?;
+            let mut hr = HRESULT(0);
+            let mut unk: Option<IUnknown> = None;
+            unsafe { op.GetActivateResult(&mut hr, &mut unk)? };
+            hr.ok()?;
+            unk.ok_or_else(|| Error::from(windows::Win32::Foundation::E_FAIL))?.cast()
+        })();
+        let _ = self.0.send(res);
+        Ok(())
+    }
+}
+
+// custom: spotify_eq
+fn activate_process_loopback(pid: u32) -> Result<IAudioClient> {
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Variant::VT_BLOB;
+    unsafe {
+        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+        let mut prop = PROPVARIANT::default();
+        (*prop.Anonymous.Anonymous).vt = VT_BLOB;
+        (*prop.Anonymous.Anonymous).Anonymous.blob.cbSize = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
+        (*prop.Anonymous.Anonymous).Anonymous.blob.pBlobData = (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>();
+
+        let (tx, rx) = sync_channel(1);
+        let handler: IActivateAudioInterfaceCompletionHandler = ActivateHandler(tx).into();
+        let _op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&prop), &handler)?;
+        // Prevent PROPVARIANT Drop from freeing stack-allocated `params`.
+        std::mem::forget(prop);
+        rx.recv_timeout(Duration::from_secs(3)).map_err(|_| Error::from(windows::Win32::Foundation::E_FAIL))?
+    }
+}
 
 /// Listen to what `app` plays and report how much each band moves, about 30 times a second. `app` is the name the
 /// player has in the media controls.
@@ -442,8 +527,25 @@ pub fn listen(app: String, post: Post<[f32; BANDS]>) {
     crate::util::thread("levels", move || {
         let mut flat = true;
         while LISTENING.load(Relaxed) == me {
-            // The output may change or vanish; start over with whatever is there.
-            let _ = capture(me, &app, &post, &mut flat);
+            // custom: spotify_eq
+            if SPOTIFY_ONLY.load(Relaxed) {
+                if let Some(pid) = find_spotify_root_pid() {
+                    if let Err(e) = capture_process(me, pid, &post, &mut flat) {
+                        eprintln!("[spotify_eq] process loopback failed ({e}); falling back to system loopback");
+                        let _ = capture(me, &app, &post, &mut flat, true);
+                    }
+                } else {
+                    if !flat {
+                        post([0.0; BANDS]);
+                        flat = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(800));
+                    continue;
+                }
+            } else {
+                // The output may change or vanish; start over with whatever is there.
+                let _ = capture(me, &app, &post, &mut flat, false);
+            }
             if LISTENING.load(Relaxed) != me {
                 break;
             }
@@ -457,6 +559,65 @@ pub fn listen(app: String, post: Post<[f32; BANDS]>) {
 }
 pub fn stop_listening() {
     LISTENING.fetch_add(1, Relaxed);
+}
+
+// custom: spotify_eq
+fn capture_process(me: u32, pid: u32, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
+    unsafe {
+        let c = activate_process_loopback(pid)?;
+        const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+        let fmt = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 48_000 * 8,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, &fmt, None)?;
+        let cap: IAudioCaptureClient = c.GetService()?;
+        c.Start()?;
+        let mut ring = vec![0f32; N];
+        let mut at = 0;
+        let mut dance = Dance::default();
+        let mut ticks = 0u32;
+        while LISTENING.load(Relaxed) == me {
+            std::thread::sleep(Duration::from_millis(33));
+            if LISTENING.load(Relaxed) != me {
+                break;
+            }
+            ticks = ticks.wrapping_add(1);
+            if !SPOTIFY_ONLY.load(Relaxed) {
+                break;
+            }
+            // Refresh Spotify PID every ~2.5s in case Spotify restarted or closed.
+            if ticks % 75 == 0 && find_spotify_root_pid() != Some(pid) {
+                break;
+            }
+            let mut any = false;
+            while cap.GetNextPacketSize()? > 0 {
+                let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+                cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
+                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null();
+                for i in 0..n as usize {
+                    let s = if silent { 0.0 } else { (*(p as *const f32).add(i * 2) + *(p as *const f32).add(i * 2 + 1)) * 0.5 };
+                    ring[at] = s;
+                    at = (at + 1) % N;
+                }
+                any |= n > 0 && !silent;
+                cap.ReleaseBuffer(n)?;
+            }
+            if let Some(levels) = dance.step(if any { bands(&ring, at, 48_000.0) } else { [SILENCE; BANDS] }) {
+                if LISTENING.load(Relaxed) == me {
+                    *flat = levels == [0.0; BANDS];
+                    post(levels);
+                }
+            }
+        }
+        post([0.0; BANDS]);
+        c.Stop()
+    }
 }
 
 /// The output that `app` plays on. Many players hide behind a name that says nothing, and then it is the usual output,
@@ -499,7 +660,7 @@ fn together(frame: &[f32]) -> f32 {
 }
 
 const N: usize = 1024;
-fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
+fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool, fallback: bool) -> Result<()> {
     unsafe {
         let e = enumerator()?;
         let d = output_of(&e, app)?;
@@ -527,6 +688,10 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
                 break;
             }
             ticks = ticks.wrapping_add(1);
+            // custom: spotify_eq — switch immediately if user enables Spotify-only mode
+            if !fallback && SPOTIFY_ONLY.load(Relaxed) {
+                break;
+            }
             // Reconnect cleanly if the selected output device changed.
             if ticks % 30 == 0 && output_of(&e, app).and_then(|ep| ep.GetId()).map(take).ok().as_deref() != Some(here.as_str()) {
                 break;
