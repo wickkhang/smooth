@@ -41,6 +41,7 @@ pub enum Grab {
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
+    Desktop(isize), // custom: show_desktop
 }
 
 /// Pointer travel that turns a click into a drag.
@@ -83,6 +84,9 @@ impl App {
 
     /// The pointer moved on screen `n`; if the bar is away, see whether it is being called.
     fn at_the_edge(&mut self, n: usize) {
+        if !self.at_edge(&self.screens[n]) {
+            return;
+        }
         // What is full screen has the edge to itself: a video has buttons there, and in a game the
         // pointer goes anywhere without being seen.
         if self.screens[n].side == Side::Here || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
@@ -171,7 +175,7 @@ impl App {
                 let i = *i;
                 self.drag_island(n, i, x);
             }
-            Grab::Window => {}
+            Grab::Window | Grab::Desktop(..) => {} // custom: show_desktop
         }
     }
 
@@ -222,6 +226,17 @@ impl App {
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
+        let over_pill = matches!(hit, Some((_, Slot::Bar(Island::Pill), _)));
+        if over_pill && !self.motion.reduced && self.st.cfg.custom.liquid_glass && self.st.cfg.custom.liquid_glass_sheen {
+            if let (Some((x, y)), Some(s)) = (at, self.screens[n].surface(Slot::Bar(Island::Pill))) {
+                let k = self.screens[n].scale;
+                s.glass.sheen_at((x - s.rect.x) * k, (y - s.rect.y) * k, true);
+            }
+        } else if over_pill {
+            if let Some(s) = self.screens[n].surface(Slot::Bar(Island::Pill)) {
+                s.glass.sheen_at(0.0, 0.0, false);
+            }
+        }
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {
                 self.screens[n].lens_to(x);
@@ -235,9 +250,20 @@ impl App {
                 let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
                 if let Slot::Bar(i) = slot {
                     self.screens[k].lift(&self.st, i, false, self.motion);
+                    if i == Island::Pill {
+                        if let Some(s) = self.screens[k].surface(Slot::Bar(Island::Pill)) {
+                            s.glass.sheen_at(0.0, 0.0, false);
+                        }
+                    }
                 }
                 if slot == Slot::Bar(Island::Apps) {
                     self.screens[k].magnify(None, self.motion);
+                }
+                // custom: show_desktop
+                if slot == Slot::Desktop {
+                    self.screens[k].hover_desktop(&self.st, false, self.motion);
+                    self.cancel(Tick::DesktopPeek);
+                    smooth_platform::desktop::peek(false);
                 }
             }
         }
@@ -246,8 +272,19 @@ impl App {
             if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
                 self.screens[n].lift(&self.st, i, true, self.motion);
             }
-            if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
-                self.screens[n].magnify(at.map(|a| a.0), self.motion);
+            if over_apps {
+                if matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
+                    if let Some((x, _)) = at {
+                        self.screens[n].lens_to(x);
+                    }
+                } else {
+                    self.screens[n].magnify(at.map(|a| a.0), self.motion);
+                }
+            }
+            // custom: show_desktop
+            if slot == Slot::Desktop {
+                self.screens[n].hover_desktop(&self.st, true, self.motion);
+                self.after(Tick::DesktopPeek, 400);
             }
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
@@ -349,6 +386,16 @@ impl App {
             return;
         }
         let Some((slot, place)) = hit else { return };
+        // custom: show_desktop
+        if slot == Slot::Desktop {
+            if button == Button::Left {
+                self.cancel(Tick::DesktopPeek);
+                self.screens[n].press_desktop(true, self.motion);
+                win::capture(Some(h));
+                self.grab = Grab::Desktop(h);
+            }
+            return;
+        }
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
@@ -471,6 +518,20 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
+            // custom: show_desktop
+            Grab::Desktop(win) => {
+                if let Some(k) = self.index(win) {
+                    self.screens[k].press_desktop(false, self.motion);
+                }
+                if win == h && button == Button::Left && self.screens[n].hit(&self.st, x, y) == Some((Slot::Desktop, None)) {
+                    self.close(false);
+                    smooth_platform::desktop::toggle();
+                    for s in &self.screens {
+                        s.raise();
+                    }
+                    self.after(Tick::Windows, 150);
+                }
+            }
             _ => {}
         }
         // What was pressed may have taken the bar off this screen.
@@ -501,6 +562,12 @@ impl App {
             Grab::Window => {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
+            }
+            // custom: show_desktop
+            Grab::Desktop(win) => {
+                if let Some(k) = self.index(win) {
+                    self.screens[k].press_desktop(false, self.motion);
+                }
             }
             Grab::Text(..) => {}
         }
@@ -542,6 +609,16 @@ impl App {
             }
             Slide::Tint => self.set(|c| c.look.tint = 0.3 + 0.65 * v),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
+            // custom: spotify_lyrics
+            Slide::LyricOffset => {
+                let ms = ((-1000.0 + 2000.0 * v) / 10.0).round() as i32 * 10;
+                self.set(|c| c.custom.lyric_offset_ms = ms.clamp(-1000, 1000));
+                self.sync_lyric();
+            }
+            Slide::EqDelay => {
+                let ms = ((120.0 * v) / 5.0).round() as i32 * 5;
+                self.set(|c| c.custom.eq_delay_ms = ms.clamp(0, 120));
+            }
         }
     }
     fn slide_end(&mut self, s: &Slide) {
@@ -1120,22 +1197,79 @@ impl App {
         let Some(n) = self.index(h) else { return };
         match at {
             Some((x, y)) => {
+                self.last = (self.screens[n].m.x + x, self.screens[n].m.y + y);
                 self.at_the_edge(n);
                 let (x, y) = self.screens[n].point(x, y);
-                let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
-                    (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
-                    if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
-                        self.open_soft(What::Home, m, r);
+                let hit = self.screens[n].hit(&self.st, x, y);
+                let on_pill = matches!(hit, Some((Slot::Bar(Island::Pill), _)));
+                self.drag_on_stash = on_pill || (self.panel() == Some(&What::Home) && matches!(hit, Some((Slot::Pop, _))));
+                if on_pill {
+                    self.cancel(Tick::DragHover);
+                    self.drag_hover = None;
+                    if self.shown.panel.is_none() && self.st.cfg.home.stash {
+                        (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
+                        if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
+                            self.open_soft(What::Home, m, r);
+                        }
                     }
+                } else if self.st.cfg.custom.drag_app_preview {
+                    if let Some((Slot::Bar(Island::Apps), Some(place))) = hit {
+                        let target = self.screens[n].spot(Slot::Bar(Island::Apps), place).and_then(|(s, r)| match &s.act {
+                            Act::App(id) if self.st.tasks.iter().any(|t| t.id == *id && !t.windows.is_empty()) => {
+                                Some(crate::app::DragHover::App(self.screens[n].m.id, id.clone(), r))
+                            }
+                            _ => None,
+                        });
+                        if let Some(target) = target {
+                            if self.drag_hover.as_ref() != Some(&target) {
+                                self.drag_hover = Some(target);
+                                self.later(Tick::DragHover, 200);
+                            }
+                        } else {
+                            self.cancel(Tick::DragHover);
+                            self.drag_hover = None;
+                        }
+                    } else if let Some((Slot::Pop, place)) = hit.filter(|_| matches!(self.panel(), Some(What::Windows(_)))) {
+                        let _ = self.screens[n].with(&self.st, self.motion, Slot::Pop, |cx, s| s.page.hover(cx, place));
+                        let target = place.and_then(|p| self.screens[n].spot(Slot::Pop, p)).and_then(|(s, _)| match s.act {
+                            Act::Window(hwnd) => Some(crate::app::DragHover::Window(hwnd)),
+                            _ => None,
+                        });
+                        if let Some(target) = target {
+                            if self.drag_hover.as_ref() != Some(&target) {
+                                self.drag_hover = Some(target);
+                                self.later(Tick::DragHover, 400);
+                            }
+                        } else {
+                            self.cancel(Tick::DragHover);
+                            self.drag_hover = None;
+                        }
+                    } else {
+                        self.cancel(Tick::DragHover);
+                        self.drag_hover = None;
+                    }
+                } else {
+                    self.cancel(Tick::DragHover);
+                    self.drag_hover = None;
                 }
                 self.cancel(Tick::Unhover);
             }
-            None => self.after(Tick::Unhover, 350),
+            None => {
+                self.cancel(Tick::DragHover);
+                self.drag_hover = None;
+                self.drag_on_stash = false;
+                self.after(Tick::Unhover, 350);
+            }
         }
     }
     pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
         use smooth_core::stash::StashKind;
+        self.cancel(Tick::DragHover);
+        self.drag_hover = None;
+        if !std::mem::take(&mut self.drag_on_stash) {
+            self.close(false);
+            return;
+        }
         if !files.is_empty() {
             self.keep(StashKind::Files(files));
         } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {

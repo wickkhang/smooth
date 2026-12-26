@@ -85,6 +85,7 @@ pub mod g {
     pub const EDIT: char = '\u{E70F}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
+    pub const SPARK: char = '\u{E9E9}';
     pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
     pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
 }
@@ -177,6 +178,7 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    pub quick: Option<crate::quick_anim::QuickFrame>,
 }
 
 /// What depends on the screen the view is on.
@@ -187,6 +189,7 @@ pub struct Ctx {
     pub monitor: isize,
     pub w: f32,
     pub h: f32,
+    pub alone: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -198,7 +201,19 @@ pub enum Kind {
 
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, quick: None }
+    }
+    pub fn with_item_transform(&mut self, center: (f32, f32), offset_y: f32, scale: f32, opacity: f32, f: impl FnOnce(&mut Ui)) {
+        let st = self.st;
+        let ctx = self.ctx;
+        let quick = self.quick;
+        let mut out = std::mem::take(&mut self.out);
+        self.p.with_item_transform(center, offset_y, scale, opacity, |p| {
+            let mut sub = Ui { p, st, c: st.pal, out: std::mem::take(&mut out), ctx, quick };
+            f(&mut sub);
+            out = sub.out;
+        });
+        self.out = out;
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }

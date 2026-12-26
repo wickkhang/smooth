@@ -264,8 +264,59 @@ pub fn preview(path: &str, px: i32) -> Option<Pixels> {
         p
     }
 }
+/// Find the registered FileTypeAssociation ProgId for Windows 11 Snipping Tool.
+fn snip_progid() -> Option<String> {
+    unsafe {
+        let mut classes = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Software\Classes"), Some(0), KEY_READ, &mut classes).is_err() {
+            return None;
+        }
+        let mut idx = 0u32;
+        let mut buf = [0u16; 128];
+        let mut found = None;
+        loop {
+            let mut len = buf.len() as u32;
+            if SHEnumKeyExW(classes, idx, PWSTR(buf.as_mut_ptr()), &mut len).is_err() {
+                break;
+            }
+            idx += 1;
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if !name.starts_with("AppX") {
+                continue;
+            }
+            let aumid = reg_text(HKEY_CURRENT_USER, &format!(r"Software\Classes\{name}\Application"), "AppUserModelID");
+            if aumid.as_deref() != Some("Microsoft.ScreenSketch_8wekyb3d8bbwe!App") {
+                continue;
+            }
+            let cmd = reg_text(HKEY_CURRENT_USER, &format!(r"Software\Classes\{name}\Shell\open\command"), "");
+            if cmd.as_deref().is_some_and(|c| c.to_ascii_lowercase().contains("snippingtool.exe")) {
+                found = Some(name);
+                break;
+            }
+        }
+        let _ = RegCloseKey(classes);
+        found
+    }
+}
+
 /// Open a picture where it can be drawn on: in the Snipping Tool, or in whatever edits pictures here.
 pub fn draw_on(path: &str) -> bool {
+    if let Some(cls) = snip_progid() {
+        let file = HSTRING::from(path);
+        let class = HSTRING::from(cls);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_CLASSNAME,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpClass: PCWSTR(class.as_ptr()),
+            nShow: 1, // SW_SHOWNORMAL
+            ..Default::default()
+        };
+        if unsafe { ShellExecuteExW(&mut info).is_ok() } {
+            return true;
+        }
+    }
     unsafe {
         let snip = || -> Result<u32> {
             let m: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL)?;

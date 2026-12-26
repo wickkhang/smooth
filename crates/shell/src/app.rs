@@ -83,6 +83,16 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    DesktopPeek, // custom: show_desktop
+    Lyric, // custom: spotify_lyrics
+    DragHover,
+    PillHover,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragHover {
+    App(isize, String, Rect),
+    Window(isize),
 }
 
 struct TrayMenu {
@@ -123,6 +133,7 @@ struct Passing {
 pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
+    pub lyrics: Sender<os::lyrics::Req>, // custom: spotify_lyrics
     pub net: Sender<net::Cmd>,
     pub notes: Sender<notify::Cmd>,
     pub light: Sender<power::Cmd>,
@@ -162,8 +173,13 @@ pub struct App {
     used_up: HashMap<(String, String, i64), f32>,
     /// When T3 Code last wrote something.
     agents_at: Option<(u64, std::time::SystemTime)>,
+    // custom: spotify_lyrics
+    lyrics_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    lyrics_key: Option<(String, String)>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
+    pub drag_hover: Option<DragHover>,
+    pub drag_on_stash: bool,
     /// Where it is, on which input window.
     pub pointer: Option<(isize, f32, f32)>,
     /// Where the last event had it, on the desktop.
@@ -245,9 +261,11 @@ impl App {
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
+        let lyrics_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)); // custom: spotify_lyrics
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
+            lyrics: os::lyrics::start(link.post(Msg::Lyrics), lyrics_gen.clone()), // custom: spotify_lyrics
             net: net::start(link.post(Msg::Net)),
             notes: notify::start(link.post(Msg::Notes)),
             light: power::brightness(link.post(Msg::Screens)),
@@ -273,7 +291,12 @@ impl App {
             walls: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
+            // custom: spotify_lyrics
+            lyrics_gen,
+            lyrics_key: None,
             hover: None,
+            drag_hover: None,
+            drag_on_stash: false,
             pointer: None,
             last: (0, 0),
             switch_cursor: None,
@@ -414,6 +437,9 @@ impl App {
             if let Some(t) = s.tick(now) {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
+            if let Some(t) = s.tick_quick(&self.st, self.motion, now) {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
         }
         self.timers.iter().map(|t| t.1).chain(next).min()
     }
@@ -490,7 +516,7 @@ impl App {
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let ends = [self.st.volume_until, self.st.media_paused_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until), self.st.clip.map(|c| c.until)];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -537,6 +563,9 @@ impl App {
                 if self.st.toast.as_ref().is_some_and(|t| t.until <= now) {
                     self.st.toast = None;
                 }
+                if self.st.media_paused_until.is_some_and(|t| t <= now) {
+                    self.st.media_paused_until = None;
+                }
                 if self.st.code.as_ref().is_some_and(|c| c.until <= now) {
                     self.st.code = None;
                     if self.soft && self.panel() == Some(&What::Code) {
@@ -544,6 +573,7 @@ impl App {
                     }
                 }
                 self.shot_expires();
+                self.clip_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
             }
             Tick::Paste => self.go_on_pasting(),
@@ -568,6 +598,27 @@ impl App {
             }
             Tick::Cover => taskbar::cover(),
             Tick::Tip => self.show_tip(),
+            // custom: show_desktop
+            Tick::DesktopPeek => {
+                if matches!(self.hover, Some((_, Slot::Desktop, _))) && matches!(self.grab, crate::input::Grab::None) {
+                    smooth_platform::desktop::peek(true);
+                }
+            }
+            Tick::Lyric => self.sync_lyric(), // custom: spotify_lyrics
+            Tick::PillHover => self.hover_pill(),
+            Tick::DragHover => match self.drag_hover.take() {
+                Some(DragHover::App(mon, id, r)) => {
+                    if self.panel() != Some(&What::Windows(id.clone())) {
+                        self.open_soft(What::Windows(id), mon, r);
+                    }
+                }
+                Some(DragHover::Window(hwnd)) => {
+                    wins::raise_for_drag(hwnd);
+                    self.close(false);
+                    self.after(Tick::Windows, 150);
+                }
+                None => {}
+            },
             Tick::Unhover => {
                 if self.soft {
                     self.close(false);
@@ -857,13 +908,45 @@ impl App {
                     }
                     None => st.cover = None,
                 }
+                let music_ok = |t: &os::media::Track| !st.cfg.custom.music_apps_only || smooth_core::lyrics::is_music_app(&t.app);
+                let was_playing = st.track.as_ref().is_some_and(|t| t.playing && music_ok(t));
+                let is_music = t.as_ref().is_some_and(music_ok);
+                let playing = is_music && t.as_ref().is_some_and(|t| t.playing);
+                if playing {
+                    st.media_paused_until = None;
+                } else if is_music {
+                    if was_playing {
+                        // Auto-collapse lyrics/media pill a few seconds after pausing.
+                        st.media_paused_until = Some(Instant::now() + Duration::from_secs(4));
+                    }
+                } else {
+                    st.media_paused_until = None;
+                }
                 st.track = t;
-                self.dirty |= topic::MEDIA;
+                if !playing {
+                    st.levels = [0.0; os::audio::BANDS];
+                    for s in self.screens.iter().filter(|s| s.has_wave()) {
+                        s.levels(&[0.0; os::audio::BANDS], Duration::from_millis(80));
+                    }
+                }
+                self.dirty |= topic::MEDIA | topic::PILL;
+                // custom: spotify_lyrics
+                self.on_track_lyrics();
+            }
+            Msg::Lyrics((gen, data)) => {
+                // custom: spotify_lyrics
+                if gen == self.lyrics_gen.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.st.lyrics = data;
+                    self.sync_lyric();
+                }
             }
             Msg::Levels(v) => {
-                st.levels = v;
+                let playing = st.track.as_ref().is_some_and(|t| t.playing && (!st.cfg.custom.music_apps_only || smooth_core::lyrics::is_music_app(&t.app)));
+                let shown = if playing { v } else { [0.0; os::audio::BANDS] };
+                let ms = st.cfg.custom.eq_delay_ms.clamp(0, 120) as u64;
+                st.levels = shown;
                 for s in self.screens.iter().filter(|s| s.has_wave()) {
-                    s.levels(&v, Duration::from_millis(60));
+                    s.levels(&shown, Duration::from_millis(ms.max(1)));
                 }
             }
             Msg::Sound(s) => {
@@ -1370,13 +1453,14 @@ impl App {
             // A screenshot preview can float above the pill while the other islands stay hidden.
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
-            let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            let pointed = s.side == Side::Pill && (!self.st.cfg.custom.dynamic_island || !crate::overlay::pill_passive(&self.st)) && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            let island = self.st.cfg.custom.dynamic_island && away && !full;
             let side = Side::of(Scene {
                 away,
                 revealed: self.revealed == Some(id),
-                used: panel == Some(false) && !shot || panel.is_none() && menu,
+                used: (panel == Some(false) && !shot && !(island && self.st.cfg.bar.floating_panels)) || (panel.is_none() && menu),
                 middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
-                news: pointed || shot || self.news(full),
+                news: island || pointed || shot || self.news(full),
             });
             if s.side != side {
                 let from = self.along(&self.screens[n]);
@@ -1387,6 +1471,34 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+        if self.st.cfg.custom.dynamic_island && self.screens.iter().any(|s| s.side == Side::Pill) {
+            if !self.waiting(Tick::PillHover) {
+                self.after(Tick::PillHover, 40);
+            }
+        }
+    }
+    fn hover_pill(&mut self) {
+        if !self.st.cfg.custom.dynamic_island {
+            return;
+        }
+        let (gx, gy) = self.pointer();
+        let mut any = false;
+        for s in &self.screens {
+            if s.side != Side::Pill {
+                continue;
+            }
+            any = true;
+            let on_mon = gx >= s.m.x && gx < s.m.x + s.m.w && gy >= s.m.y && gy < s.m.y + s.m.h;
+            let over = on_mon
+                && s.island(Island::Pill).is_some_and(|r| {
+                    let (x, y) = s.point(gx - s.m.x, gy - s.m.y);
+                    r.contains(x, y)
+                });
+            s.fade_pill(&self.st, over, self.motion);
+        }
+        if any {
+            self.after(Tick::PillHover, 40);
+        }
     }
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
     fn news(&self, full: bool) -> bool {
@@ -1395,7 +1507,8 @@ impl App {
         // A code is offered for longer than anyone wants the pill in the way.
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let shot = st.shot.is_some_and(|s| s.until > now);
-        st.volume_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
+        let clip = st.clip.is_some_and(|c| c.until > now);
+        st.volume_until.is_some_and(|t| t > now) || !full && (shot || clip || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -1949,7 +2062,7 @@ impl App {
         }
         let g = |c: &Config| {
             let g = &c.general;
-            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
+            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide, c.custom.dynamic_island)
         };
         if g(&was) != g(&now) {
             self.take_over();
@@ -1957,6 +2070,22 @@ impl App {
         }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
+        }
+        if !now.custom.clip_pill {
+            self.drop_clip();
+        }
+        if was.custom.spotify_lyrics != now.custom.spotify_lyrics {
+            self.on_track_lyrics();
+        }
+        if was.custom.liquid_glass != now.custom.liquid_glass {
+            self.after(Tick::Restyle, 0);
+        }
+        if was.custom.liquid_glass_sheen != now.custom.liquid_glass_sheen && !now.custom.liquid_glass_sheen {
+            for s in &self.screens {
+                if let Some(pill) = s.surface(Slot::Bar(Island::Pill)) {
+                    pill.glass.sheen_at(0.0, 0.0, false);
+                }
+            }
         }
         if was.weather.town != now.weather.town {
             self.st.weather = None;
@@ -2015,6 +2144,137 @@ impl App {
             // The disk may be full or busy; what is not written yet is not forgotten.
             self.unsaved = u;
             self.later(Tick::Save, 30_000);
+        }
+    }
+
+    // custom: spotify_lyrics
+    fn on_track_lyrics(&mut self) {
+        use smooth_core::lyrics::{is_spotify, normalize_key};
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some((artist, title, duration)) = self
+            .st
+            .track
+            .as_ref()
+            .filter(|t| self.st.cfg.custom.spotify_lyrics && is_spotify(&t.app) && !t.title.is_empty())
+            .map(|t| (t.artist.clone(), t.title.clone(), t.duration))
+        else {
+            self.lyrics_gen.fetch_add(1, SeqCst);
+            self.lyrics_key = None;
+            self.st.lyrics = None;
+            if self.st.lyric.text.is_some() || self.st.lyric.prev.is_some() || self.st.lyric.interlude || self.st.lyric.past_intro {
+                self.st.lyric = LyricView::default();
+                self.dirty |= topic::MEDIA;
+            }
+            self.cancel(Tick::Lyric);
+            return;
+        };
+        let key = normalize_key(&artist, &title);
+        if Some(&key) != self.lyrics_key.as_ref() {
+            let gen = self.lyrics_gen.fetch_add(1, SeqCst) + 1;
+            self.lyrics_key = Some(key);
+            self.st.lyrics = None;
+            if self.st.lyric.text.is_some() || self.st.lyric.prev.is_some() || self.st.lyric.interlude || self.st.lyric.past_intro {
+                self.st.lyric = LyricView::default();
+                self.dirty |= topic::MEDIA;
+            }
+            self.cancel(Tick::Lyric);
+            let _ = self.to.lyrics.send(os::lyrics::Req { gen, artist, title, duration });
+        } else {
+            self.sync_lyric();
+        }
+    }
+    // custom: spotify_lyrics
+    pub(crate) fn sync_lyric(&mut self) {
+        use crate::views::bar;
+        use smooth_core::lyrics::LyricMode;
+        use smooth_motion::Spring;
+        let transition = Duration::from_secs_f32(bar::LYRIC_TRANSITION_MS / 1000.0);
+        let now = Instant::now();
+        self.cancel(Tick::Lyric);
+        if let (Some(track), Some(lyrics)) = (&self.st.track, &self.st.lyrics) {
+            if self.st.cfg.custom.spotify_lyrics && smooth_core::lyrics::is_spotify(&track.app) {
+                let pos = (track.now() + self.st.cfg.custom.lyric_offset_ms.clamp(-1000, 1000) as f64 / 1000.0).max(0.0);
+                let active = lyrics.active_at(pos);
+                let next_text = active.as_ref().map(|a| a.text.to_owned());
+                let next_now = active.as_ref().map_or(0, |a| a.now_ms);
+                let next_start = active.as_ref().map_or(0, |a| a.start_ms);
+                let next_end = active.as_ref().map_or(0, |a| a.end_ms);
+                let next_past_intro = lyrics.past_intro(pos);
+                let next_interlude = lyrics.is_interlude_at(pos, track.duration);
+                let spring = (!self.motion.reduced).then_some(Spring::new(bar::LYRIC_SPRING_OMEGA, bar::LYRIC_SPRING_ZETA));
+                let mut changed = false;
+
+                if next_past_intro != self.st.lyric.past_intro || next_interlude != self.st.lyric.interlude {
+                    self.st.lyric.past_intro = next_past_intro;
+                    self.st.lyric.interlude = next_interlude;
+                    changed = true;
+                }
+
+                if next_text != self.st.lyric.text {
+                    let old = self.st.lyric.text.take();
+                    self.st.lyric.prev = old;
+                    self.st.lyric.text = next_text;
+                    self.st.lyric.changed_at = if self.motion.reduced { None } else { Some(now) };
+                    self.st.lyric.words = match active.as_ref().map(|a| a.mode) {
+                        Some(LyricMode::WordSynced(w)) => w.clone(),
+                        _ => Vec::new(),
+                    };
+                    self.st.lyric.word_anims = vec![WordAnim::default(); self.st.lyric.words.len()];
+                    self.st.lyric.now_ms = next_now;
+                    self.st.lyric.line_start_ms = next_start;
+                    self.st.lyric.line_end_ms = next_end;
+                    changed = true;
+                } else if let Some(at) = self.st.lyric.changed_at {
+                    if now.saturating_duration_since(at) >= transition {
+                        self.st.lyric.prev = None;
+                        self.st.lyric.changed_at = None;
+                    }
+                    changed = true;
+                }
+
+                // Drive per-word spring lift & scale targets from current playback position.
+                let mut glow_active = false;
+                let max_lift = bar::LYRIC_LIFT_PX.clamp(-0.14 * bar::LYRIC_SIZE, 0.0);
+                for (w, anim) in self.st.lyric.words.iter().zip(self.st.lyric.word_anims.iter_mut()) {
+                    let is_active = track.playing && next_now >= w.start_ms && next_now <= w.end_ms;
+                    if next_now >= w.start_ms && next_now <= w.end_ms + bar::LYRIC_GLOW_TAIL_MS as u64 {
+                        glow_active = true;
+                    }
+                    if is_active != anim.active {
+                        anim.active = is_active;
+                        let dur = w.end_ms.saturating_sub(w.start_ms) as f32;
+                        let k = if dur < bar::LYRIC_SHORT_DUR_MS { (dur / bar::LYRIC_SHORT_DUR_MS).clamp(0.25, 1.0) } else { 1.0 };
+                        let (lift_t, scale_t) = if is_active { (max_lift * k, 1.0 + (bar::LYRIC_SCALE_MAX - 1.0) * k) } else { (0.0, 1.0) };
+                        anim.lift.go(now, lift_t, spring);
+                        anim.scale.go(now, scale_t, spring);
+                    }
+                }
+
+                let any_spring = self.st.lyric.word_anims.iter().any(|a| !a.lift.settled(now) || !a.scale.settled(now));
+                let transitioning = self.st.lyric.changed_at.is_some();
+                let line_active = self.st.lyric.words.is_empty() && self.st.lyric.text.is_some();
+                if ((!self.st.lyric.words.is_empty() || line_active) && next_now != self.st.lyric.now_ms) || any_spring || glow_active {
+                    self.st.lyric.now_ms = next_now;
+                    changed = true;
+                }
+                if changed {
+                    self.dirty |= topic::MEDIA;
+                }
+
+                let frame = os::lyrics::frame_ms();
+                if transitioning || any_spring || (track.playing && (glow_active || line_active)) {
+                    self.later(Tick::Lyric, frame);
+                } else if track.playing {
+                    let next_word = self.st.lyric.words.iter().find(|w| w.start_ms > next_now).map(|w| w.start_ms - next_now);
+                    let delay = next_word.or_else(|| lyrics.next_change_ms(pos)).map(|ms| ms.clamp(20, 2000)).unwrap_or(1000);
+                    self.later(Tick::Lyric, delay);
+                }
+                return;
+            }
+        }
+        if self.st.lyric.text.is_some() || self.st.lyric.prev.is_some() || self.st.lyric.interlude || self.st.lyric.past_intro {
+            self.st.lyric = LyricView::default();
+            self.dirty |= topic::MEDIA;
         }
     }
 

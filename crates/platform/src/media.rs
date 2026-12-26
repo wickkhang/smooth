@@ -277,7 +277,22 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 picked = Some(name(&all[(at + 1) % all.len()]));
             }
             if matches!(cmd, Cmd::Sessions | Cmd::Other) || watch.is_none() {
-                let chosen = picked.as_ref().and_then(|p| all.iter().find(|s| name(s) == *p).cloned()).or_else(|| m.GetCurrentSession().ok());
+                // custom: spotify_lyrics
+                let playing = |s: &Session| s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).is_ok_and(|x| x == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                let chosen = picked
+                    .as_ref()
+                    .and_then(|p| all.iter().find(|s| name(s) == *p).cloned())
+                    .or_else(|| {
+                        let cur = m.GetCurrentSession().ok();
+                        if cur.as_ref().is_some_and(|s| smooth_core::lyrics::is_music_app(&name(s)) && playing(s)) {
+                            return cur;
+                        }
+                        all.iter()
+                            .find(|s| smooth_core::lyrics::is_spotify(&name(s)) && playing(s))
+                            .or_else(|| all.iter().find(|s| smooth_core::lyrics::is_music_app(&name(s)) && playing(s)))
+                            .cloned()
+                            .or(cur)
+                    });
                 let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
                 if !same {
                     watch = chosen.and_then(|c| Watch::new(c, &own).ok());

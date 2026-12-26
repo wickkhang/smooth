@@ -91,7 +91,7 @@ pub fn draw(ui: &mut Ui) {
             .into_iter()
             .map(|t| {
                 let (name, n) = match t {
-                    Tab::Stash => (tr("Stash"), 0),
+                    Tab::Stash => (tr("Clipboard"), st.stash.items.len()),
                     Tab::Todo => (tr("To do"), st.todos.iter().filter(|t| !t.done).count()),
                     Tab::Notes => (tr("Notifications"), st.unread()),
                 };
@@ -265,7 +265,8 @@ pub fn body(ui: &mut Ui) {
                 let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
                 let title = super::clips::title(i);
                 let sub = if matches!(i.kind, StashKind::Code { .. }) { super::clips::about(i) } else { String::new() };
-                let s = ui.spot(hit, &format!("{}: {title}", tr("Copy")), 12.0, Act::StashCopy(i.id));
+                let (label, act) = if st.cfg.custom.clip_direct_paste { (tr("Paste"), Act::Paste(i.id)) } else { (tr("Copy"), Act::StashCopy(i.id)) };
+                let s = ui.spot(hit, &format!("{label}: {title}"), 12.0, act);
                 s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
                 s.take = Some(i.id);
                 r.cut_left(6.0);
@@ -285,7 +286,7 @@ pub fn body(ui: &mut Ui) {
                 }
             }
             let [more, clear] = a.center(a.w.min(340.0), 28.0).columns(2, 8.0)[..] else { return };
-            ui.button(more, None, tr("Show everything"), Kind::Quiet, Act::Open(What::Clips));
+            ui.button(more, Some(g::STASH), tr("Show everything"), Kind::Quiet, Act::Open(What::Clips));
             ui.button(clear, None, tr("Clear everything"), Kind::Quiet, Act::StashClear);
         }
         Tab::Todo => {

@@ -129,6 +129,7 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub custom: Custom,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -286,6 +287,30 @@ pub struct Ai {
     pub accounts: BTreeMap<String, Seat>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Custom {
+    // 1. Bar & Taskbar
+    pub dynamic_island: bool,
+    pub show_desktop: bool,
+    pub drag_app_preview: bool,
+    pub proportional_previews: bool,
+    // 2. Clipboard & Pill
+    pub clip_pill: bool,
+    pub clip_direct_paste: bool,
+    // 3. Music & Lyrics
+    pub spotify_lyrics: bool,
+    pub music_apps_only: bool,
+    pub lyric_offset_ms: i32,
+    pub eq_delay_ms: i32,
+    // 4. Visual & Glass
+    pub liquid_glass: bool,
+    pub liquid_glass_sheen: bool,
+    // 5. Motion & Animations
+    pub quick_container_anim: bool,
+    pub quick_motion_blur: bool,
+}
+
 impl Default for General {
     fn default() -> Self {
         Self {
@@ -379,6 +404,26 @@ impl Default for Ai {
         Self { t3: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
     }
 }
+impl Default for Custom {
+    fn default() -> Self {
+        Self {
+            dynamic_island: false,
+            show_desktop: true,
+            drag_app_preview: true,
+            proportional_previews: true,
+            clip_pill: true,
+            clip_direct_paste: true,
+            spotify_lyrics: true,
+            music_apps_only: true,
+            lyric_offset_ms: 0,
+            eq_delay_ms: 25,
+            liquid_glass: true,
+            liquid_glass_sheen: true,
+            quick_container_anim: true,
+            quick_motion_blur: true,
+        }
+    }
+}
 impl Ai {
     /// What to show for a limit of which this share, 0–1, is used.
     pub fn shown(&self, used: f32) -> f32 {
@@ -419,6 +464,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            custom: section(&t, "custom"),
         };
         c.repair();
         c
@@ -438,6 +484,8 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        self.custom.lyric_offset_ms = self.custom.lyric_offset_ms.clamp(-1000, 1000);
+        self.custom.eq_delay_ms = self.custom.eq_delay_ms.clamp(0, 120);
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };

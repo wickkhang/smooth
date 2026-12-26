@@ -88,6 +88,8 @@ impl App {
             self.sketch = Some(id);
         } else if let Some(p) = c.small.filter(|_| shot) {
             self.offer(id, p);
+        } else if self.st.cfg.custom.clip_pill {
+            self.offer_clip(id);
         }
     }
     pub fn keep(&mut self, k: StashKind) {
@@ -115,6 +117,9 @@ impl App {
         }
         if self.st.shot.is_some_and(|s| self.st.stash.get(s.id).is_none()) {
             self.drop_shot();
+        }
+        if self.st.clip.is_some_and(|c| self.st.stash.get(c.id).is_none()) {
+            self.drop_clip();
         }
         if self.panel() == Some(&What::Clips) {
             self.list_clips();
@@ -255,7 +260,14 @@ impl App {
     /// Copy it, go back to the window the user was in, and press Ctrl+V there.
     pub fn paste(&mut self, id: u64) {
         let Some(k) = self.st.stash.get(id).map(|i| i.kind.clone()) else { return };
-        let to = self.before();
+        let front = wins::foreground();
+        let to = if self.before() != 0 {
+            self.before()
+        } else if front != 0 && !self.screens.iter().any(|s| s.input == front) {
+            front
+        } else {
+            self.st.active
+        };
         // Windows does not pass keys on to a program that may do more than we may.
         let blocked = to == 0 || !wins::exists(to) || wins::is_shell(wins::pid(util::hwnd(to))) || wins::elevated(wins::pid(util::hwnd(to))) && !wins::elevated(std::process::id());
         if blocked || self.run.hands_off {
@@ -368,6 +380,30 @@ impl App {
             self.thin_out();
         }
     }
+    fn offer_clip(&mut self, id: u64) {
+        if self.game {
+            return;
+        }
+        let now = Instant::now();
+        let until = now + Duration::from_secs(self.st.cfg.alerts.seconds as u64);
+        self.st.clip = Some(ClipOffer { id, until });
+        self.dirty |= topic::PILL | topic::NOTES;
+    }
+    pub fn clip_expires(&mut self) {
+        let now = Instant::now();
+        let Some(c) = self.st.clip.filter(|c| c.until <= now) else { return };
+        let looking = self.taking.is_some() || matches!(self.hover, Some((_, Slot::Bar(Island::Pill), _)));
+        if looking {
+            self.st.clip = Some(ClipOffer { until: now + LINGER, ..c });
+        } else {
+            self.drop_clip();
+        }
+    }
+    pub fn drop_clip(&mut self) {
+        if self.st.clip.take().is_some() {
+            self.dirty |= topic::PILL | topic::NOTES;
+        }
+    }
     /// Is this the Snipping Tool telling what the pill already shows?
     pub fn told_by_shot(&self, aumid: &str) -> bool {
         aumid.starts_with(SNIPPING) && self.shots.recent(Instant::now())
@@ -409,7 +445,7 @@ impl App {
                     p.stroke(a, 12.0, 1.0, st.pal.line);
                 }
                 None => {
-                    let mut ui = Ui::new(p, st, crate::ui::Ctx { apps: 0, monitor, w, h });
+                    let mut ui = Ui::new(p, st, crate::ui::Ctx { apps: 0, monitor, w, h, alone: false });
                     let c = ui.c;
                     ui.p.fill(a, 13.0, if c.dark { smooth_core::color::rgb(0x26262b) } else { smooth_core::color::rgb(0xf6f6f8) });
                     let mut r = a.inset(7.0, 7.0);
@@ -475,6 +511,7 @@ impl App {
         let Some(t) = self.taking.take() else { return };
         self.cancel(Tick::Level);
         let shot = self.st.shot.filter(|s| s.id == t.id);
+        let clip = self.st.clip.filter(|c| c.id == t.id);
         // A screenshot nobody wanted returns to the pill.
         let back = t.face.filter(|_| shot.is_some() && !yes && !self.motion.flight().is_zero());
         for s in &mut self.screens {
@@ -486,6 +523,13 @@ impl App {
             } else {
                 self.st.shot = Some(Shot { until: Instant::now() + AGAIN, away: back.is_some(), ..s });
                 self.flight = back.map(|picture| Flight { picture, at: self.pointer(), width: t.size.0, fresh: false });
+                self.dirty |= topic::PILL | topic::NOTES;
+            }
+        } else if let Some(c) = clip {
+            if yes {
+                self.drop_clip();
+            } else {
+                self.st.clip = Some(ClipOffer { until: Instant::now() + AGAIN, ..c });
                 self.dirty |= topic::PILL | topic::NOTES;
             }
         }

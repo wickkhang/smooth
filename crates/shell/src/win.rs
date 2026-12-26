@@ -276,11 +276,11 @@ pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
     unsafe {
         let all = CreateRectRgn(0, 0, 0, 0);
         for (l, t, r, b, q) in boxes {
-            let one = CreateRoundRectRgn(*l, *t, *r + 1, *b + 1, *q * 2, *q * 2);
+            let one = if *q > 0 { CreateRoundRectRgn(*l, *t, *r + 1, *b + 1, *q * 2, *q * 2) } else { CreateRectRgn(*l, *t, *r + 1, *b + 1) };
             CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
             let _ = DeleteObject(one.into());
         }
-        SetWindowRgn(hwnd(input), Some(all), false);
+        SetWindowRgn(hwnd(input), Some(all), true);
     }
 }
 pub fn visible(h: isize, on: bool) {

@@ -9,6 +9,7 @@ pub mod feeds;
 pub mod i18n;
 pub mod ics;
 pub mod layout;
+pub mod lyrics; // custom: spotify_lyrics
 pub mod quickadd;
 pub mod release;
 pub mod removal;

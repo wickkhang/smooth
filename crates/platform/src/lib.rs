@@ -6,9 +6,11 @@ pub mod agents;
 pub mod apps;
 pub mod audio;
 pub mod clipboard;
+pub mod desktop; // custom: show_desktop
 pub mod files;
 pub mod image;
 pub mod keys;
+pub mod lyrics; // custom: spotify_lyrics
 pub mod media;
 pub mod net;
 pub mod notify;

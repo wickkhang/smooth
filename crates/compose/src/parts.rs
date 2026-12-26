@@ -133,15 +133,36 @@ impl Wave {
         visual.SetSize(v2(r.w, r.h))?;
         visual.SetOffset(v3(r.x, r.y))?;
         let props = c.CreatePropertySet()?;
-        let step = r.w / BAR.len() as f32;
-        let w = (step * 0.62).round().max(2.0);
-        let mut shapes = vec![];
-        for (i, n) in BAR.iter().enumerate() {
+        for n in &BAR {
             props.InsertScalar(n, 0.0)?;
+        }
+        // custom: spotify_lyrics — wide symmetric equalizer for mid-song instrumental breaks.
+        let wide = r.w > 80.0;
+        let count = if wide { (((r.w / 10.5).round() as usize).clamp(15, 37)) | 1 } else { BAR.len() };
+        let n = count as f32;
+        let step = r.w / n;
+        let w = if wide { 4.0f32 } else { (step * 0.62).round().max(2.0) };
+        // Uniform integer spacing so every gap between bars matches exactly.
+        let gap = ((r.w - n * w) / (n - 1.0)).floor().max(1.0);
+        let start = ((r.w - (n * w + (n - 1.0) * gap)) / 2.0).round();
+        let mid = (n - 1.0) / 2.0;
+        let mut shapes = vec![];
+        for i in 0..count {
             let geo = c.CreateRoundedRectangleGeometry()?;
             geo.SetCornerRadius(v2(w / 2.0, w / 2.0))?;
-            let x = (i as f32 * step + (step - w) / 2.0).round();
-            let tall = format!("({w} + ({} - {w}) * p.{n})", r.h);
+            let x = start + i as f32 * (w + gap);
+            let level_expr = if wide {
+                let u = ((i as f32 - mid).abs() / mid.max(1.0)).clamp(0.0, 1.0);
+                let pos = u * (BAR.len() - 1) as f32;
+                let b0 = pos.floor() as usize;
+                let b1 = (b0 + 1).min(BAR.len() - 1);
+                let frac = pos - b0 as f32;
+                let env = (1.0 - 0.35 * u * u) * (0.86 + 0.14 * (i as f32 * 1.35).cos());
+                format!("({:.3} * p.{} + {:.3} * p.{})", (1.0 - frac) * env, BAR[b0], frac * env, BAR[b1])
+            } else {
+                format!("p.{}", BAR[i])
+            };
+            let tall = format!("({w} + ({} - {w}) * {level_expr})", r.h);
             for (name, e) in [(h!("Size"), format!("Vector2({w}, {tall})")), (h!("Offset"), format!("Vector2({x}, ({} - {tall}) / 2)", r.h))] {
                 let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
                 e.SetReferenceParameter(h!("p"), &props)?;

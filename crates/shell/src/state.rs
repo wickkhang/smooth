@@ -83,10 +83,11 @@ pub enum Page {
     Ai,
     Feeds,
     Privacy,
+    Custom,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::Custom, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,6 +125,8 @@ pub enum Slide {
     Seek,
     Tint,
     IconSize,
+    LyricOffset, // custom: spotify_lyrics
+    EqDelay, // custom: spotify_lyrics
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,6 +320,13 @@ pub struct Shot {
     pub away: bool,
 }
 
+/// Something recently copied to the clipboard, offered in the pill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipOffer {
+    pub id: u64,
+    pub until: Instant,
+}
+
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pill {
@@ -325,11 +335,40 @@ pub enum Pill {
     Volume,
     Toast,
     Shot,
+    Clip,
     Code,
     Timer,
     Media,
     Next(usize),
     Idle,
+}
+
+// custom: spotify_lyrics
+#[derive(Clone, Copy, Debug)]
+pub struct WordAnim {
+    pub lift: smooth_motion::Animated,
+    pub scale: smooth_motion::Animated,
+    pub active: bool,
+}
+impl Default for WordAnim {
+    fn default() -> Self {
+        Self { lift: smooth_motion::Animated::new(0.0), scale: smooth_motion::Animated::new(1.0), active: false }
+    }
+}
+
+// custom: spotify_lyrics
+#[derive(Clone, Debug, Default)]
+pub struct LyricView {
+    pub text: Option<String>,
+    pub prev: Option<String>,
+    pub changed_at: Option<Instant>,
+    pub words: Vec<smooth_core::lyrics::WordSpan>,
+    pub word_anims: Vec<WordAnim>,
+    pub now_ms: u64,
+    pub line_start_ms: i64,
+    pub line_end_ms: i64,
+    pub past_intro: bool,
+    pub interlude: bool,
 }
 
 pub struct State {
@@ -358,6 +397,9 @@ pub struct State {
     pub wanted: RefCell<HashSet<String>>,
 
     pub track: Option<os::media::Track>,
+    // custom: spotify_lyrics
+    pub lyrics: Option<Arc<smooth_core::lyrics::SyncedLyrics>>,
+    pub lyric: LyricView,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
@@ -382,7 +424,9 @@ pub struct State {
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
     pub shot: Option<Shot>,
+    pub clip: Option<ClipOffer>,
     pub volume_until: Option<Instant>,
+    pub media_paused_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
 
     pub weather: Option<Weather>,
@@ -448,6 +492,9 @@ impl State {
             icons: Default::default(),
             wanted: Default::default(),
             track: None,
+            // custom: spotify_lyrics
+            lyrics: None,
+            lyric: LyricView::default(),
             players: vec![],
             cover: None,
             levels: Default::default(),
@@ -468,7 +515,9 @@ impl State {
             toast: None,
             code: None,
             shot: None,
+            clip: None,
             volume_until: None,
+            media_paused_until: None,
             tray: vec![],
             weather: None,
             towns: vec![],
@@ -582,24 +631,28 @@ impl State {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
+        let clip = self.clip.filter(|_| self.cfg.custom.clip_pill).map(|c| c.until).filter(|t| *t > now);
+        let music_ok = |t: &os::media::Track| !self.cfg.custom.music_apps_only || smooth_core::lyrics::is_music_app(&t.app);
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
-        } else if shot.is_some() && shot > toast {
-            // Of these two whichever came last.
+        } else if shot.is_some() && shot >= clip && shot > toast {
+            // Of these three whichever came last.
             Pill::Shot
+        } else if clip.is_some() && clip > toast {
+            Pill::Clip
         } else if toast.is_some() {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
         } else if self.timer.is_some() {
             Pill::Timer
-        } else if self.track.as_ref().is_some_and(|t| t.playing) {
+        } else if self.track.as_ref().is_some_and(|t| t.playing && music_ok(t)) {
             Pill::Media
         } else if let Some(i) = self.next_event() {
             Pill::Next(i)
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.track.is_some() {
+        } else if self.media_paused_until.is_some_and(|u| u > now) && self.track.as_ref().is_some_and(music_ok) {
             Pill::Media
         } else {
             Pill::Idle
@@ -653,7 +706,7 @@ mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });
         st.main = 1;
         for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
-            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
+            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor, size: (0, 0) });
             st.owner.insert(hwnd, id.into());
         }
         let task = |id: &str, windows: &[isize], pinned| Task { id: id.into(), windows: windows.to_vec(), pinned };

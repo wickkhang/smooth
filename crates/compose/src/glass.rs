@@ -16,6 +16,26 @@ use windows::Graphics::Effects::IGraphicsEffectSource;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
+// === APPLE LIQUID GLASS TUNING ===
+pub const LG_PILL_BLUR_SIGMA: f32 = 11.0;      // Trong hơn Acrylic gốc (~24px)
+pub const LG_PANEL_BLUR_SIGMA: f32 = 17.0;     // Panel nhiều chữ giữ độ đọc cao
+pub const LG_REFRACT_BLUR_SIGMA: f32 = 3.5;    // Viền thấu kính nét & trong hơn lõi
+pub const LG_REFRACT_SCALE: f32 = 1.055;       // Hệ số phóng đại quang học ở viền kính
+pub const LG_SATURATION_DARK: f32 = 1.95;
+pub const LG_SATURATION_LIGHT: f32 = 1.72;
+pub const LG_TINT_ALPHA_PILL: f32 = 0.58;      // Giảm đục cho Dynamic Island
+pub const LG_SPECULAR_DARK: f32 = 0.58;        // Viền sáng trên-trái (dark mode)
+pub const LG_SPECULAR_LIGHT: f32 = 0.92;       // Viền sáng trên-trái (light mode)
+pub const LG_COUNTER_LIGHT_DARK: f32 = 0.26;   // Phản xạ ngược dưới-phải
+pub const LG_DISPERSION_STRENGTH: f32 = 0.14;  // Ánh tán sắc lạnh/ấm rất mảnh ở góc bo
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GlassProfile {
+    #[default]
+    Panel,
+    LiquidPill,
+}
+
 pub fn ui_color(c: Color) -> windows::UI::Color {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     windows::UI::Color { A: q(c.a), R: q(c.r), G: q(c.g), B: q(c.b) }
@@ -41,6 +61,8 @@ pub struct GlassStyle {
     pub backdrop: Backdrop,
     pub shadow: CompositionNineGridBrush,
     pub shadow_reach: f32,
+    pub scale: f32,
+    pub refract_mask: CompositionNineGridBrush,
 }
 
 impl GlassStyle {
@@ -55,8 +77,42 @@ impl GlassStyle {
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+
+        // SDF refraction band mask: bright along the outer curved lens band, transparent in the core.
+        let r_corner = (24.0 * scale).round().max(8.0);
+        let rn = (r_corner * 2.0) as u32 + 4;
+        let rpx = refract_mask_pixels(rn, r_corner);
+        let rlayer = gfx.layer()?;
+        rlayer.paint(rn as f32, rn as f32, 1.0, |p| p.raw(rn, rn, &rpx))?;
+        rlayer.stretch()?;
+        let refract_mask = gfx.compositor.CreateNineGridBrush()?;
+        refract_mask.SetInsets(r_corner)?;
+        refract_mask.SetSource(rlayer.brush())?;
+
+        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, scale, refract_mask })
     }
+}
+
+fn refract_mask_pixels(n: u32, corner: f32) -> Vec<u8> {
+    let half = n as f32 / 2.0;
+    let band = (corner * 0.52).max(2.0);
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
+            let (qx, qy) = (px - half + corner, py - half + corner);
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+            let a = if d <= 0.0 {
+                let inward = -d;
+                (1.0 - (inward / band).clamp(0.0, 1.0)).powi(2)
+            } else {
+                0.0
+            };
+            let v = (a * 255.0).round() as u8;
+            out.extend_from_slice(&[v, v, v, v]);
+        }
+    }
+    out
 }
 
 fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
@@ -91,7 +147,13 @@ pub struct Glass {
     pub root: ContainerVisual,
     props: CompositionPropertySet,
     backdrop: SpriteVisual,
+    refract_edge: SpriteVisual,
     tint: SpriteVisual,
+    pointer_sheen: SpriteVisual,
+    pointer_brush: RefCell<Option<CompositionRadialGradientBrush>>,
+    sheen_on: Cell<bool>,
+    live_backdrop: Cell<bool>,
+    profile: Cell<GlassProfile>,
     shadow: SpriteVisual,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
@@ -138,8 +200,11 @@ impl Glass {
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
-        let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
-        for v in [&backdrop, &tint] {
+        let (backdrop, refract_edge, tint, pointer_sheen) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
+        refract_edge.SetIsVisible(false)?;
+        pointer_sheen.SetIsVisible(false)?;
+        pointer_sheen.SetOpacity(0.0)?;
+        for v in [&backdrop, &refract_edge, &tint, &pointer_sheen] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
@@ -158,6 +223,15 @@ impl Glass {
         shape.SetStrokeThickness(1.0)?;
         rim.Shapes()?.Append(&shape)?;
 
+        // Inner specular / micro-dispersion rim (enabled for LiquidPill).
+        let inner_line = c.CreateRoundedRectangleGeometry()?;
+        inner_line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 1.5, g.py - g.h * g.ay + 1.5)"))?)?;
+        inner_line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 3, 0), Max(g.h - 3, 0))"))?)?;
+        inner_line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 1.5, 0), Max(Min(g.r, g.h / 2) - 1.5, 0))"))?)?;
+        let inner_shape = c.CreateSpriteShapeWithGeometry(&inner_line)?;
+        inner_shape.SetStrokeThickness(0.0)?;
+        rim.Shapes()?.Append(&inner_shape)?;
+
         let kids = root.Children()?;
         kids.InsertAtTop(&shadow)?;
         kids.InsertAtTop(&body)?;
@@ -169,7 +243,13 @@ impl Glass {
             root,
             props,
             backdrop,
+            refract_edge,
             tint,
+            pointer_sheen,
+            pointer_brush: RefCell::new(None),
+            sheen_on: Cell::new(false),
+            live_backdrop: Cell::new(false),
+            profile: Cell::new(GlassProfile::Panel),
             shadow,
             rim,
             content,
@@ -201,26 +281,93 @@ impl Glass {
         Ok(x)
     }
 
+    pub fn set_profile(&self, p: GlassProfile) -> bool {
+        self.profile.replace(p) != p
+    }
+
+    pub fn sheen_at(&self, local_x: f32, local_y: f32, on: bool) {
+        if self.profile.get() != GlassProfile::LiquidPill || !self.live_backdrop.get() {
+            return;
+        }
+        if on {
+            if let Some(b) = self.pointer_brush.borrow().as_ref() {
+                let _ = b.SetEllipseCenter(Vector2 { X: local_x, Y: local_y });
+            }
+        }
+        if self.sheen_on.replace(on) != on {
+            let _ = fade(&self.pointer_sheen, None, if on { 1.0 } else { 0.0 }, Duration::from_millis(120), Duration::ZERO);
+        }
+    }
+
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
+        let is_pill = self.profile.get() == GlassProfile::LiquidPill;
+        let live = matches!(s.backdrop, Backdrop::Live);
+        self.live_backdrop.set(live);
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back.
+                    // Apple Liquid Glass: crystal-clear blur + vibrant saturation + subtle luminance lift.
                     let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
-                    let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
+                    let sigma = (if is_pill { LG_PILL_BLUR_SIGMA } else { LG_PANEL_BLUR_SIGMA }) * s.scale;
+                    let blurred = Effect::blur(src.cast::<IGraphicsEffectSource>()?, sigma);
+                    let sat = Effect::saturation(blurred.cast::<IGraphicsEffectSource>()?, if p.dark { LG_SATURATION_DARK } else { LG_SATURATION_LIGHT });
+                    let fx = if is_pill {
+                        let lift = if p.dark { 0.025 } else { 0.04 };
+                        let gain = if p.dark { 1.04 } else { 1.02 };
+                        Effect::color_matrix(
+                            sat.cast::<IGraphicsEffectSource>()?,
+                            [
+                                gain, 0.0, 0.0, 0.0,
+                                0.0, gain, 0.0, 0.0,
+                                0.0, 0.0, gain, 0.0,
+                                0.0, 0.0, 0.0, 1.0,
+                                lift, lift, lift, 0.0,
+                            ],
+                        )
+                    } else {
+                        sat.clone()
+                    };
+                    let brush = c
+                        .CreateEffectFactory(&fx)
+                        .and_then(|f| f.CreateBrush())
+                        .or_else(|_| c.CreateEffectFactory(&sat).and_then(|f| f.CreateBrush()))?;
                     brush.SetSourceParameter(h!("behind"), &behind)?;
                     self.backdrop.SetBrush(&brush)?;
+
+                    if is_pill {
+                        let rsrc = CompositionEffectSourceParameter::Create(h!("behind"))?;
+                        let rblur = Effect::blur(rsrc.cast::<IGraphicsEffectSource>()?, LG_REFRACT_BLUR_SIGMA * s.scale);
+                        let rsat = Effect::saturation(rblur.cast::<IGraphicsEffectSource>()?, 2.05);
+                        let rscale = Effect::scale_2d(rsat.cast::<IGraphicsEffectSource>()?, LG_REFRACT_SCALE, LG_REFRACT_SCALE, 0.0, 0.0);
+                        if let Ok(rbrush) = c.CreateEffectFactory(&rscale).and_then(|f| f.CreateBrush()) {
+                            rbrush.SetSourceParameter(h!("behind"), &behind)?;
+                            let mask = c.CreateMaskBrush()?;
+                            mask.SetSource(&rbrush)?;
+                            mask.SetMask(&s.refract_mask)?;
+                            self.refract_edge.SetBrush(&mask)?;
+                            self.refract_edge.SetIsVisible(true)?;
+                        } else {
+                            self.refract_edge.SetIsVisible(false)?;
+                        }
+                    } else {
+                        self.refract_edge.SetIsVisible(false)?;
+                    }
                 } else {
                     self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
+                    self.refract_edge.SetIsVisible(false)?;
                 }
             }
-            Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
-            Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
+            Backdrop::Wallpaper(b) => {
+                self.backdrop.SetBrush(b)?;
+                self.refract_edge.SetIsVisible(false)?;
+            }
+            Backdrop::Solid => {
+                self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
+                self.refract_edge.SetIsVisible(false)?;
+            }
         }
         if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live);
             if live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
                 let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
@@ -240,24 +387,91 @@ impl Glass {
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
+        let tint_mult = if is_pill && live { LG_TINT_ALPHA_PILL } else if live { 0.78 } else { 1.0 };
+        let glass_alpha = |col: Color| col.alpha(col.a * tint_mult);
+        let top_gloss = if is_pill && live {
+            if p.dark { 0.18 } else { 0.36 }
+        } else if p.dark {
+            0.14
+        } else {
+            0.28
+        };
+        let top_sheen = glass_alpha(p.tint.0).mix(Color::WHITE, top_gloss);
         let tint = c.CreateLinearGradientBrush()?;
         tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(top_sheen))?)?;
+        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(if is_pill { 0.18 } else { 0.28 }, ui_color(glass_alpha(p.tint.0)))?)?;
+        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(glass_alpha(p.tint.1)))?)?;
         self.tint.SetBrush(&tint)?;
 
+        if is_pill && live {
+            let radial = c.CreateRadialGradientBrush()?;
+            radial.SetMappingMode(CompositionMappingMode::Absolute)?;
+            radial.SetEllipseRadius(Vector2 { X: 96.0 * s.scale, Y: 48.0 * s.scale })?;
+            let center_alpha = if p.dark { 0.16 } else { 0.28 };
+            radial.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(Color::WHITE.alpha(center_alpha)))?)?;
+            radial.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(Color::WHITE.alpha(0.0)))?)?;
+            self.pointer_sheen.SetBrush(&radial)?;
+            self.pointer_sheen.SetIsVisible(true)?;
+            *self.pointer_brush.borrow_mut() = Some(radial);
+        } else {
+            self.pointer_sheen.SetIsVisible(false)?;
+            self.pointer_sheen.SetOpacity(0.0)?;
+            self.sheen_on.set(false);
+            *self.pointer_brush.borrow_mut() = None;
+        }
+
+        // Directional Fresnel specular rim: bright top-left edge, soft middle, subtle bottom-right refraction bounce.
         let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        rim.SetStartPoint(Vector2 { X: 0.08, Y: 0.0 })?;
+        rim.SetEndPoint(Vector2 { X: 0.92, Y: 1.0 })?;
+        let hi = Color::WHITE.alpha(if p.dark { LG_SPECULAR_DARK } else { LG_SPECULAR_LIGHT });
+        let mid = p.rim.alpha(p.rim.a * 0.45);
+        let bounce = Color::WHITE.alpha(if p.dark { LG_COUNTER_LIGHT_DARK } else { 0.56 });
+        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(hi))?)?;
+        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.48, ui_color(mid))?)?;
+        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(bounce))?)?;
+        let rim_shape = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+        rim_shape.SetStrokeThickness((1.25 * s.scale).max(1.15))?;
+        rim_shape.SetStrokeBrush(&rim)?;
+
+        // Inner micro-dispersion rim for LiquidPill.
+        let inner_shape = self.rim.Shapes()?.GetAt(1)?.cast::<CompositionSpriteShape>()?;
+        if is_pill && live {
+            let disp = c.CreateLinearGradientBrush()?;
+            disp.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            disp.SetEndPoint(Vector2 { X: 1.0, Y: 1.0 })?;
+            let cool = Color { r: 0.72, g: 0.92, b: 1.0, a: LG_DISPERSION_STRENGTH };
+            let warm = Color { r: 1.0, g: 0.88, b: 0.76, a: LG_DISPERSION_STRENGTH * 0.85 };
+            disp.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(cool))?)?;
+            disp.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.5, ui_color(Color::WHITE.alpha(0.0)))?)?;
+            disp.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(warm))?)?;
+            inner_shape.SetStrokeThickness((1.0 * s.scale).max(1.0))?;
+            inner_shape.SetStrokeBrush(&disp)?;
+        } else {
+            inner_shape.SetStrokeThickness(0.0)?;
+        }
 
         self.shadow.SetBrush(&s.shadow)?;
         let r = s.shadow_reach;
         self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+    }
+
+    // custom: show_desktop
+    pub fn narrow_shadow(&self, scale: f32, strength: f32, corner: f32) -> Result<()> {
+        let (reach, corner) = ((34.0 * scale).round(), (corner * scale).round());
+        let inset = reach + corner;
+        let n = (inset * 2.0) as u32 + 2;
+        let px = shadow_pixels(n, reach, corner, strength);
+        let layer = self.gfx.layer()?;
+        layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
+        layer.stretch()?;
+        let nine = self.gfx.compositor.CreateNineGridBrush()?;
+        nine.SetInsets(inset)?;
+        nine.SetSource(layer.brush())?;
+        self.shadow.SetBrush(&nine)
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
@@ -318,6 +532,11 @@ impl Glass {
         let [px, py, w, h, r] = [0, 1, 2, 3, 4].map(|i| v[i].target());
         let (ax, ay) = self.anchor.get();
         Shape { rect: rect(px - w * ax, py - h * ay, w, h), radius: r }
+    }
+    /// Left edge of pinned content (`content`/`above`) in physical pixels right now.
+    pub fn pinned_left(&self, now: Instant) -> f32 {
+        let v = self.values.borrow();
+        v[0].value(now) - v[2].target() * self.anchor.get().0
     }
     pub fn settled(&self, now: Instant) -> bool {
         self.values.borrow().iter().all(|v| v.settled(now))

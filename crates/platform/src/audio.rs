@@ -279,6 +279,7 @@ const N: usize = 1024;
 fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
     unsafe {
         let d = enumerator()?.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        let dev_id = d.GetId().ok().map(crate::util::take).unwrap_or_default();
         let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
         let f = c.GetMixFormat()?;
         let (channels, rate, bits) = ((*f).nChannels as usize, (*f).nSamplesPerSec as f32, (*f).wBitsPerSample);
@@ -295,10 +296,26 @@ fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
         let mut at = 0;
         let mut out = [0f32; BANDS];
         let mut quiet = 0;
+        let mut ticks = 0u32;
+        let mut no_packets = 0u32;
         while LISTENING.load(Relaxed) == me {
             std::thread::sleep(Duration::from_millis(33));
+            ticks = ticks.wrapping_add(1);
+            // Reconnect cleanly if the default output device changed or stopped delivering packets.
+            if ticks % 30 == 0 {
+                let cur_id = enumerator()
+                    .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia))
+                    .and_then(|ep| ep.GetId())
+                    .ok()
+                    .map(crate::util::take);
+                if cur_id.as_deref() != Some(dev_id.as_str()) {
+                    break;
+                }
+            }
             let mut any = false;
+            let mut saw_packet = false;
             while cap.GetNextPacketSize()? > 0 {
+                saw_packet = true;
                 let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null();
@@ -310,6 +327,14 @@ fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
             }
+            if saw_packet {
+                no_packets = 0;
+            } else {
+                no_packets += 1;
+                if no_packets >= 45 {
+                    break;
+                }
+            }
             let now = if any { bands(&ring, at, rate) } else { [0.0; BANDS] };
             for (o, n) in out.iter_mut().zip(now) {
                 // Up at once, down gently.
@@ -318,8 +343,11 @@ fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
             quiet = if out.iter().all(|v| *v < 0.01) { quiet + 1 } else { 0 };
             if quiet < 4 {
                 post(out);
+            } else if quiet == 4 {
+                post([0.0; BANDS]);
             }
         }
+        post([0.0; BANDS]);
         c.Stop()
     }
 }
