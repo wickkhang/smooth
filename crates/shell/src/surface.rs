@@ -657,14 +657,48 @@ impl Page {
                         }
                     }
                     _ => {
-                        if let Some(w) = self.wave.take() {
-                            self.part_out(cx, w.2.visual.cast()?, soft)?;
-                        }
+                        let prev = self.wave.take();
                         let w = Wave::new(cx.gfx, r, c)?;
+                        // Start immediately at live loudness so the morphing equalizer is alive on frame 0.
+                        let _ = w.set(&cx.st.levels, Duration::from_millis(1));
                         if soft {
                             fade(&w.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                         }
                         kids.InsertAtTop(&w.visual)?;
+                        // custom: spotify_lyrics — morph smoothly from the small wave to the wide equalizer and back.
+                        if let Some((old_r, _, old_w)) = prev {
+                            let morphing = (old_r.w > 80.0 * k) != (r.w > 80.0 * k);
+                            if morphing && !cx.motion.reduced {
+                                let expanding = r.w > old_r.w;
+                                let spring = if expanding { cx.motion.panel() } else { cx.motion.retreat() };
+                                let fade_in = if expanding { cx.motion.content_in() } else { cx.motion.popover() };
+                                let fade_out = if expanding { cx.motion.content_out() } else { cx.motion.popover() };
+                                // Anchor both visuals at their right-middle edge so expansion grows left from the mini wave
+                                // and contraction collapses neatly back right into the mini wave.
+                                let _ = old_w.visual.SetCenterPoint(Vector3 { X: old_r.w, Y: old_r.h / 2.0, Z: 0.0 });
+                                let _ = w.visual.SetCenterPoint(Vector3 { X: r.w, Y: r.h / 2.0, Z: 0.0 });
+                                let dx = old_r.right() - r.right();
+                                let from_sx = if expanding { 0.18 } else { 2.6 };
+                                let from_sy = (old_r.h / r.h.max(1.0)).clamp(0.6, 1.4);
+                                let _ = go(&w.visual, h!("Offset.X"), Some(r.x + dx), r.x, spring, Duration::ZERO);
+                                let _ = go(&w.visual, h!("Scale.X"), Some(from_sx), 1.0, spring, Duration::ZERO);
+                                let _ = go(&w.visual, h!("Scale.Y"), Some(from_sy), 1.0, spring, Duration::ZERO);
+                                let _ = fade(&w.visual, Some(0.0), 1.0, fade_in, Duration::ZERO);
+
+                                let to_sx = if expanding { 1.35 } else { 0.25 };
+                                let to_sy = (r.h / old_r.h.max(1.0)).clamp(0.6, 1.4);
+                                let _ = go(&old_w.visual, h!("Offset.X"), None, old_r.x - dx, spring, Duration::ZERO);
+                                let _ = go(&old_w.visual, h!("Scale.X"), None, to_sx, spring, Duration::ZERO);
+                                let _ = go(&old_w.visual, h!("Scale.Y"), None, to_sy, spring, Duration::ZERO);
+                                let _ = fade(&old_w.visual, None, 0.0, fade_out, Duration::ZERO);
+                                let keep = fade_out.max(Duration::from_millis(280));
+                                if let Ok(v) = old_w.visual.cast::<Visual>() {
+                                    self.gone.push((self.root.clone(), v, Instant::now() + keep));
+                                }
+                            } else {
+                                self.drop_part(&old_w.visual);
+                            }
+                        }
                         self.wave = Some((r, c, w));
                     }
                 }
@@ -789,8 +823,6 @@ impl Page {
                         l.stretch()?;
                         l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
                         holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
-                    }
-                    if fresh {
                         // It stands on the edge of the screen; the mark turns around its middle.
                         let ground = if s.draw.turns() { (0.5, 0.5) } else { edge.anchor() };
                         l.visual.SetCenterPoint(Vector3 { X: r.w * ground.0, Y: r.h * ground.1, Z: 0.0 })?;
@@ -1292,6 +1324,18 @@ impl Surface {
             b.resume(cx, &self.what, old.scroll)?;
         }
         std::mem::replace(&mut self.page, next).remove(&self.glass);
+        Ok(())
+    }
+    /// Repaint the chrome layer of a Quick Panel with choreography and optional motion/bridge blur.
+    pub fn paint_quick_frame(&mut self, cx: &Cx, frame: Option<crate::quick_anim::QuickFrame>, motion_sigma: f32, bridge_sigma: f32) -> Result<()> {
+        let mut out = Out::default();
+        self.page.chrome.paint_blurred(self.rect.w, self.rect.h, cx.scale, motion_sigma, bridge_sigma, |p| {
+            let mut ui = Ui::new(p, cx.st, cx.ctx);
+            ui.quick = frame;
+            views::draw(&mut ui, &self.what);
+            out = ui.out;
+        })?;
+        self.page.out = out;
         Ok(())
     }
     /// A point of the overlay as a point of the page, if it is on this glass.

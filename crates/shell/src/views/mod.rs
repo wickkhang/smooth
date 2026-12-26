@@ -91,7 +91,7 @@ pub fn topics(w: &What) -> u32 {
     use smooth_core::config::Island as I;
     use topic::*;
     match w {
-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | KEYBOARD | WEATHER,
+        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | KEYBOARD | NET | POWER | WEATHER | PRIVACY,
         What::Island(I::Status) => CLOCK | SECOND | NET | SOUND | POWER | WEATHER | PRIVACY | KEYBOARD,
         What::Island(I::Tray) | What::Widget(I::Tray) => TRAY | ICONS,
         What::Island(I::ShowDesktop) => 0,
@@ -166,6 +166,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
             match st.pill(monitor) {
                 Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
                 Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
+                Pill::Clip => format!("c{}", st.clip.map_or(0, |c| c.id)),
                 Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
                 Pill::Hint => st.hint.as_ref().map_or(String::new(), |h| format!("h{}{}", h.what, h.how)),
                 Pill::Idle => format!("{:?}", st.cfg.pill.at_rest),

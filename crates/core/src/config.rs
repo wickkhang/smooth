@@ -333,6 +333,7 @@ pub struct Config {
     pub feeds: Feeds,
     pub ai: Ai,
     pub tools: Tools,
+    pub custom: Custom,
 }
 
 /// Something of Windows another program can stand in for.
@@ -1085,6 +1086,30 @@ impl General {
         ((Self::SIZE_MIN + (Self::SIZE_MAX - Self::SIZE_MIN) * v) / 5.0).round() * 5.0
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Custom {
+    // 1. Bar & Taskbar
+    pub dynamic_island: bool,
+    pub show_desktop: bool,
+    pub drag_app_preview: bool,
+    pub proportional_previews: bool,
+    // 2. Clipboard & Pill
+    pub clip_pill: bool,
+    pub clip_direct_paste: bool,
+    // 3. Music & Lyrics
+    pub spotify_lyrics: bool,
+    pub music_apps_only: bool,
+    pub lyric_offset_ms: i32,
+    pub eq_delay_ms: i32,
+    // 4. Visual & Glass
+    pub liquid_glass: bool,
+    pub liquid_glass_sheen: bool,
+    // 5. Motion & Animations
+    pub quick_container_anim: bool,
+    pub quick_motion_blur: bool,
+}
 impl Default for General {
     fn default() -> Self {
         Self {
@@ -1328,6 +1353,26 @@ impl Default for Ai {
         }
     }
 }
+impl Default for Custom {
+    fn default() -> Self {
+        Self {
+            dynamic_island: false,
+            show_desktop: true,
+            drag_app_preview: true,
+            proportional_previews: true,
+            clip_pill: true,
+            clip_direct_paste: true,
+            spotify_lyrics: true,
+            music_apps_only: true,
+            lyric_offset_ms: 0,
+            eq_delay_ms: 25,
+            liquid_glass: true,
+            liquid_glass_sheen: true,
+            quick_container_anim: true,
+            quick_motion_blur: true,
+        }
+    }
+}
 impl Ai {
     /// What to show for a limit of which this share, 0–1, is used.
     pub fn shown(&self, used: f32) -> f32 {
@@ -1383,6 +1428,7 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
             tools: section(&t, "tools"),
+            custom: section(&t, "custom"),
         };
         // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {
@@ -1432,6 +1478,8 @@ impl Config {
         self.home.remind_minutes = self.home.remind_minutes.clamp(0, 24 * 60);
         self.home.timers = self.home.timers.map(|m| m.clamp(1, 180));
         self.feeds.remember = self.feeds.remember.clamp(10, 1000);
+        self.custom.lyric_offset_ms = self.custom.lyric_offset_ms.clamp(-1000, 1000);
+        self.custom.eq_delay_ms = self.custom.eq_delay_ms.clamp(0, 120);
     }
     /// The settings after somebody else changed the file. `None` while it is not whole: an editor may be halfway through, and a slip
     /// must not throw away what is in use.

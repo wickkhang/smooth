@@ -519,13 +519,22 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
         let mut ring = vec![0f32; N];
         let mut at = 0;
         let mut dance = Dance::default();
+        let mut ticks = 0u32;
+        let mut no_packets = 0u32;
         while LISTENING.load(Relaxed) == me {
             std::thread::sleep(Duration::from_millis(33));
             if LISTENING.load(Relaxed) != me {
                 break;
             }
+            ticks = ticks.wrapping_add(1);
+            // Reconnect cleanly if the selected output device changed.
+            if ticks % 30 == 0 && output_of(&e, app).and_then(|ep| ep.GetId()).map(take).ok().as_deref() != Some(here.as_str()) {
+                break;
+            }
             let mut any = false;
+            let mut saw_packet = false;
             while cap.GetNextPacketSize()? > 0 {
+                saw_packet = true;
                 let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null();
@@ -536,6 +545,14 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
                 }
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
+            }
+            if saw_packet {
+                no_packets = 0;
+            } else {
+                no_packets += 1;
+                if no_packets >= 45 {
+                    break;
+                }
             }
             if let Some(levels) = dance.step(if any { bands(&ring, at, rate) } else { [SILENCE; BANDS] }) {
                 if LISTENING.load(Relaxed) == me {
@@ -548,6 +565,7 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
                 break;
             }
         }
+        post([0.0; BANDS]);
         c.Stop()
     }
 }

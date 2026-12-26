@@ -145,11 +145,12 @@ pub enum Page {
     Ai,
     Feeds,
     Privacy,
+    Custom,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 14] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 15] =
+        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::Custom, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -201,6 +202,8 @@ pub enum Slide {
     Recent,
     Distance,
     Size,
+    LyricOffset, // custom: spotify_lyrics
+    EqDelay, // custom: spotify_lyrics
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -558,6 +561,12 @@ pub struct Hint {
 /// How long paused music stays in the pill, where one can go on with it.
 const SILENCE: Duration = Duration::from_secs(300);
 
+/// Something recently copied to the clipboard, offered in the pill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipOffer {
+    pub id: u64,
+    pub until: Instant,
+}
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pill {
@@ -571,6 +580,7 @@ pub enum Pill {
     Hint,
     Toast,
     Shot,
+    Clip,
     Code,
     Timer,
     Media,
@@ -597,6 +607,33 @@ impl TrayDrag {
     }
 }
 
+// custom: spotify_lyrics
+#[derive(Clone, Copy, Debug)]
+pub struct WordAnim {
+    pub lift: smooth_motion::Animated,
+    pub scale: smooth_motion::Animated,
+    pub active: bool,
+}
+impl Default for WordAnim {
+    fn default() -> Self {
+        Self { lift: smooth_motion::Animated::new(0.0), scale: smooth_motion::Animated::new(1.0), active: false }
+    }
+}
+
+// custom: spotify_lyrics
+#[derive(Clone, Debug, Default)]
+pub struct LyricView {
+    pub text: Option<String>,
+    pub prev: Option<String>,
+    pub changed_at: Option<Instant>,
+    pub words: Vec<smooth_core::lyrics::WordSpan>,
+    pub word_anims: Vec<WordAnim>,
+    pub now_ms: u64,
+    pub line_start_ms: i64,
+    pub line_end_ms: i64,
+    pub past_intro: bool,
+    pub interlude: bool,
+}
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -657,6 +694,9 @@ pub struct State {
     pub track: Option<os::media::Track>,
     /// Since when it has been silent.
     pub silent: Option<Instant>,
+    // custom: spotify_lyrics
+    pub spotify_lyrics: Option<Arc<smooth_core::lyrics::SyncedLyrics>>,
+    pub lyric: LyricView,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
@@ -700,6 +740,7 @@ pub struct State {
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
     pub shot: Option<Shot>,
+    pub clip: Option<ClipOffer>,
     pub volume_until: Option<Instant>,
     /// The app whose volume the pill shows, and how loud it is, if it is not that of everything.
     pub louder: Option<(String, f32)>,
@@ -717,6 +758,7 @@ pub struct State {
     pub keys: Option<Keys>,
     /// How bright the panel is in percent, if Windows tells.
     pub bright: Option<u8>,
+    pub media_paused_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
     pub tray_drag: Option<TrayDrag>,
 
@@ -879,6 +921,9 @@ impl State {
             wanted: Default::default(),
             track: None,
             silent: None,
+            // custom: spotify_lyrics
+            spotify_lyrics: None,
+            lyric: LyricView::default(),
             players: vec![],
             cover: None,
             levels: Default::default(),
@@ -910,6 +955,7 @@ impl State {
             toast: None,
             code: None,
             shot: None,
+            clip: None,
             volume_until: None,
             louder: None,
             song_until: None,
@@ -920,6 +966,7 @@ impl State {
             hint: None,
             keys: None,
             bright: None,
+            media_paused_until: None,
             tray: vec![],
             tray_drag: None,
             weather: None,
@@ -1327,9 +1374,12 @@ impl State {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && self.cfg.alerts.card == Corner::Off);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
-        if shot.is_some() && shot > toast {
-            // Of these two whichever came last.
+        let clip = self.clip.filter(|_| self.cfg.custom.clip_pill).map(|c| c.until).filter(|t| *t > now);
+        if shot.is_some() && shot >= clip && shot > toast {
+            // Of these three whichever came last.
             Pill::Shot
+        } else if clip.is_some() && clip > toast {
+            Pill::Clip
         } else if toast.is_some() {
             Pill::Toast
         } else if self.tells(monitor) && self.code.as_ref().is_some_and(|c| c.until > now) {
@@ -1342,15 +1392,17 @@ impl State {
     }
     /// What it shows when nothing has just happened. That can last for hours.
     pub fn pill_rest(&self) -> Pill {
+        let now = Instant::now();
+        let music_ok = |t: &os::media::Track| !self.cfg.custom.music_apps_only || smooth_core::lyrics::is_music_app(&t.app);
         if self.timer.is_some() {
             Pill::Timer
-        } else if self.music().is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
+        } else if self.music().is_some_and(|t| music_ok(t) && (t.playing || self.keys.is_some_and(|k| k.hold))) {
             Pill::Media
         } else if let Some((start, title)) = self.next_event() {
             Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.music().is_some() && self.gives_way().is_none_or(|t| t > Instant::now()) {
+        } else if self.music().is_some_and(music_ok) && self.media_paused_until.is_none_or(|u| u > now) && self.gives_way().is_none_or(|t| t > now) {
             Pill::Media
         } else {
             Pill::Idle
@@ -1568,7 +1620,7 @@ pub mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         (st.main, st.bars) = (1, vec![1, 2]);
         for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
-            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
+            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor, size: (0, 0) });
             st.owner.insert(hwnd, id.into());
         }
         let task = |id: &str, windows: &[isize], pinned| Task { id: id.into(), windows: windows.to_vec(), pinned };

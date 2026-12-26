@@ -103,6 +103,7 @@ pub mod g {
     pub const QR: char = '\u{ED14}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
+    pub const SPARK: char = '\u{E9E9}';
     pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
     pub const SAVER: [char; 11] = ['\u{E863}', '\u{E864}', '\u{E865}', '\u{E866}', '\u{E867}', '\u{E868}', '\u{E869}', '\u{E86A}', '\u{E86B}', '\u{EA94}', '\u{EA95}'];
     pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
@@ -274,6 +275,7 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    pub quick: Option<crate::quick_anim::QuickFrame>,
 }
 
 /// What depends on the screen the view is on.
@@ -284,6 +286,7 @@ pub struct Ctx {
     pub monitor: isize,
     pub w: f32,
     pub h: f32,
+    pub alone: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -296,7 +299,19 @@ pub enum Kind {
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
         p.mirror(st.rtl);
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, quick: None }
+    }
+    pub fn with_item_transform(&mut self, center: (f32, f32), offset_y: f32, scale: f32, opacity: f32, f: impl FnOnce(&mut Ui)) {
+        let st = self.st;
+        let ctx = self.ctx;
+        let quick = self.quick;
+        let mut out = std::mem::take(&mut self.out);
+        self.p.with_item_transform(center, offset_y, scale, opacity, |p| {
+            let mut sub = Ui { p, st, c: st.pal, out: std::mem::take(&mut out), ctx, quick };
+            f(&mut sub);
+            out = sub.out;
+        });
+        self.out = out;
     }
     /// What the view declared, where it really is on the page. Until then all places count from the side where one begins to
     /// read; whoever paints afterwards means the real ones too.

@@ -373,12 +373,23 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             if news.sessions || turn || watch.is_none() || news.players && !quiet.is_empty() {
                 let of = |app: &str| all.iter().find(|s| name(s) == app).cloned();
                 let before = watch.as_ref().map(|w| name(&w.session)).unwrap_or_default();
+                // custom: spotify_lyrics
+                let playing = |s: &Session| s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).is_ok_and(|x| x == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
                 let chosen = picked.as_ref().and_then(|(s, app)| Some(all[place(&all, s, app, name)?].clone())).or_else(|| {
-                    let current = m.GetCurrentSession().ok()?;
-                    let id = name(&current);
+                    let current = m.GetCurrentSession().ok();
+                    let preferred = if current.as_ref().is_some_and(|s| smooth_core::lyrics::is_music_app(&name(s)) && playing(s)) {
+                        current
+                    } else {
+                        all.iter()
+                            .find(|s| smooth_core::lyrics::is_spotify(&name(s)) && playing(s))
+                            .or_else(|| all.iter().find(|s| smooth_core::lyrics::is_music_app(&name(s)) && playing(s)))
+                            .cloned()
+                            .or(current)
+                    }?;
+                    let id = name(&preferred);
                     let app = follow(&id, &before, &players, &quiet);
                     if app == id {
-                        Some(current)
+                        Some(preferred)
                     } else {
                         of(app)
                     }

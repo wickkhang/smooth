@@ -31,6 +31,30 @@ pub const SHOT_ROUND: f32 = 10.0;
 const WORDS_W: f32 = 320.0;
 pub const CODE_SIZE: (f32, f32) = (400.0, 196.0);
 
+// custom: spotify_lyrics — lyric animation & shader tuning knobs
+pub const LYRIC_SIZE: f32 = 17.0;
+pub const LYRIC_WEIGHT: u16 = 600;
+pub const LYRIC_WIDTH: f32 = 300.0;
+pub const LYRIC_SPRING_OMEGA: f32 = 15.0; // rad/s (snappy settle without wobble)
+pub const LYRIC_SPRING_ZETA: f32 = 1.0; // critically damped: zero overshoot/bounce
+pub const LYRIC_LIFT_PX: f32 = -2.1; // max upward pop (clamped to -0.14 * LYRIC_SIZE)
+pub const LYRIC_SCALE_MAX: f32 = 1.045; // 1.04–1.05 around word horizontal center
+pub const LYRIC_SHORT_DUR_MS: f32 = 180.0; // dampen pop for rapid rap syllables
+pub const LYRIC_UNLIT_ALPHA: f32 = 0.36; // dimmed unsung lyric opacity
+pub const LYRIC_FEATHER_RATIO: f32 = 0.15; // soft-edge wipe fraction of word width
+pub const LYRIC_FEATHER_MIN_PX: f32 = 8.0;
+pub const LYRIC_FEATHER_MAX_PX: f32 = 18.0;
+pub const LYRIC_GLOW_OUTER_R: f32 = 8.0; // outer bloom sigma (7–9px)
+pub const LYRIC_GLOW_OUTER_ALPHA: f32 = 0.32; // outer peak alpha (0.28–0.38)
+pub const LYRIC_GLOW_INNER_R: f32 = 3.2; // inner bloom sigma (~0.4x outer)
+pub const LYRIC_GLOW_INNER_ALPHA: f32 = 0.40; // inner peak alpha (0.35–0.45)
+pub const LYRIC_GLOW_MIN_DUR_MS: f32 = 180.0; // dur_weight ramp start
+pub const LYRIC_GLOW_RAMP_MS: f32 = 420.0; // dur_weight ramp width
+pub const LYRIC_GLOW_TAIL_MS: f32 = 180.0; // exponential decay tail after end_ms
+pub const LYRIC_TRANSITION_MS: f32 = 290.0; // line crossfade + defocus blur (260–320ms)
+pub const LYRIC_SLIDE_PX: f32 = 6.0; // vertical slide distance on line change
+pub const LYRIC_BLUR_MAX_PX: f32 = 3.0; // max defocus blur sigma during line change
+
 /// Lays things out along the bar: from left to right, or `down`. Without a painter it only measures.
 struct Flow<'u, 'a, 'p> {
     ui: Option<&'u mut Ui<'a, 'p>>,
@@ -133,29 +157,32 @@ pub fn pill_height(st: &State, monitor: isize) -> f32 {
 pub fn draw(ui: &mut Ui, i: Island) {
     let (st, ctx) = (ui.st, ui.ctx);
     let (sh, upright) = (ui.p.shared(), st.cfg.bar.edge.upright());
-    if let Some(whole) = whole(st, i, ctx.monitor) {
-        let a = ui.p.area();
-        let s = ui.spot(a, &whole.0, super::radius(st, &What::Island(i), (a.w, a.h)), whole.1);
-        let toast = st.toast.as_ref().filter(|_| i == Island::Pill && st.pill(ctx.monitor) == Pill::Toast);
-        s.alt = toast.and_then(|t| super::note::about(st, &t.note, t.to == To::Flash)).unwrap_or(Act::Open(What::Menu(Menu::Bar)));
-        s.detail = detail(st, i, ctx.monitor);
-        s.take = match st.pill(ctx.monitor) {
-            Pill::Shot if i == Island::Pill => st.shot.map(|s| s.id),
-            Pill::Toast if i == Island::Pill => offered(st),
-            _ => None,
-        };
-        s.tip = match i {
-            // A number alone says neither which limit it is nor whether that much is used or left.
-            Island::Ai => Some(s.detail.clone()).filter(|d| !d.is_empty()),
-            Island::ShowDesktop => Some(s.label.clone()),
-            // What was left out, and which number it is.
-            i if i.meter() && (upright || st.cfg.bar.meters != Meters::Full) => Some(format!("{} · {}", s.label, s.detail)),
-            Island::ScreenTime | Island::Github if upright => Some([s.label.as_str(), &s.detail].join(" · ").trim_end_matches(" · ").into()),
-            Island::Pill if st.pill(ctx.monitor) != Pill::Idle => None,
-            Island::Pill if st.cfg.pill.at_rest == AtRest::Dot => Some(s.label.clone()),
-            Island::Pill if upright => Some(s.detail.clone()),
-            _ => None,
-        };
+    if !(i == Island::Pill && (ctx.alone || st.cfg.custom.dynamic_island)) {
+        if let Some(whole) = whole(st, i, ctx.monitor) {
+            let a = ui.p.area();
+            let s = ui.spot(a, &whole.0, super::radius(st, &What::Island(i), (a.w, a.h)), whole.1);
+            let toast = st.toast.as_ref().filter(|_| i == Island::Pill && st.pill(ctx.monitor) == Pill::Toast);
+            s.alt = toast.and_then(|t| super::note::about(st, &t.note, t.to == To::Flash)).unwrap_or(Act::Open(What::Menu(Menu::Bar)));
+            s.detail = detail(st, i, ctx.monitor);
+            s.take = match st.pill(ctx.monitor) {
+                Pill::Shot if i == Island::Pill => st.shot.map(|s| s.id),
+                Pill::Clip if i == Island::Pill => st.clip.map(|c| c.id),
+                Pill::Toast if i == Island::Pill => offered(st),
+                _ => None,
+            };
+            s.tip = match i {
+                // A number alone says neither which limit it is nor whether that much is used or left.
+                Island::Ai => Some(s.detail.clone()).filter(|d| !d.is_empty()),
+                Island::ShowDesktop => Some(s.label.clone()),
+                // What was left out, and which number it is.
+                i if i.meter() && (upright || st.cfg.bar.meters != Meters::Full) => Some(format!("{} · {}", s.label, s.detail)),
+                Island::ScreenTime | Island::Github if upright => Some([s.label.as_str(), &s.detail].join(" · ").trim_end_matches(" · ").into()),
+                Island::Pill if st.pill(ctx.monitor) != Pill::Idle => None,
+                Island::Pill if st.cfg.pill.at_rest == AtRest::Dot => Some(s.label.clone()),
+                Island::Pill if upright => Some(s.detail.clone()),
+                _ => None,
+            };
+        }
     }
     island(&mut Flow::new(Some(ui), sh, st, ctx, i), st, ctx, i);
 }
@@ -246,6 +273,11 @@ fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
             },
             Pill::Hint => (st.hint.as_ref().map(|h| format!("{} {}", h.what, h.how).trim().into())?, Act::Toggle(What::Home)),
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
+            Pill::Clip => {
+                let c = st.clip?;
+                let title = st.stash.get(c.id).map(super::clips::title).filter(|t| !t.is_empty()).unwrap_or_else(|| tr("Copied").into());
+                (pair(tr("Paste"), &title), Act::Paste(c.id))
+            }
             Pill::Code => (pair(tr("Copy"), &st.code.as_ref()?.digits), Act::CopyCode),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(if st.cfg.pill.player { What::Player } else { What::Home })),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
@@ -1229,7 +1261,14 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
 /// What comes up only for a moment stays as `wide` as what was there, as far as it can, so that the neighbours keep their places.
 fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
     let c = f.c;
+    let merged = ctx.alone || st.cfg.custom.dynamic_island;
+    let left_start = f.x;
     match what {
+        Pill::Idle if merged => {
+            f.gap(14.0);
+            f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
+            f.gap(6.0);
+        }
         Pill::Idle => match (st.cfg.pill.at_rest, &st.weather) {
             // As round as it gets.
             (AtRest::Dot, _) => f.add(PILL_H, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent)),
@@ -1302,7 +1341,18 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
             let shown = w.clamp(60.0, 210.0);
             let Some(keys) = st.keys.filter(|k| k.monitor == ctx.monitor && st.cfg.pill.keys) else {
-                if singing(st) {
+                // custom: spotify_lyrics
+                if smooth_core::lyrics::is_spotify(&t.app) && st.lyric.interlude && st.lyric.text.is_none() && st.lyric.prev.is_none() {
+                    // Mid-song instrumental break: expand the live equalizer to keep exact pill width.
+                    f.gap(2.0);
+                    f.add(LYRIC_WIDTH + 40.0, |ui, r| ui.out.wave = Some((r.center(LYRIC_WIDTH + 40.0, 26.0), music_color(st))));
+                    f.gap(14.0);
+                    return;
+                }
+                if smooth_core::lyrics::is_spotify(&t.app) && (st.lyric.text.is_some() || st.lyric.prev.is_some() || st.lyric.past_intro) {
+                    let accent = music_color(st);
+                    f.add(LYRIC_WIDTH, |ui, r| draw_lyric(ui, r, &st.lyric, accent, c));
+                } else if singing(st) {
                     f.add(LYRIC.min(ctx.w * 0.16), |ui, r| sung(ui, st, t, r));
                 } else {
                     f.add(shown, |ui, r| song(ui, st, t, r));
@@ -1429,6 +1479,22 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             });
             f.gap(20.0);
         }
+        Pill::Clip => {
+            let Some(item) = st.clip.and_then(|c| st.stash.get(c.id)) else { return };
+            f.gap(8.0);
+            f.add(30.0, |ui, r| super::clips::tile(ui, item, r.center(30.0, 30.0), 8.0));
+            f.gap(10.0);
+            let title = super::clips::title(item);
+            let title = if title.is_empty() { tr("Copied").to_string() } else { title };
+            let about = super::clips::about(item);
+            let sub = if about.is_empty() { tr("Copied").to_string() } else { format!("{} · {about}", tr("Copied")) };
+            let w = f.sh.measure(&title, 13.0, 600, None).0.max(f.sh.measure(&sub, 11.5, 400, None).0).clamp(80.0, 220.0).ceil() + 2.0;
+            f.add(w, |ui, r| {
+                ui.text(&title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
+                ui.text(&sub, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
+            });
+            f.gap(16.0);
+        }
         Pill::Code => {
             let Some(k) = &st.code else { return };
             f.gap(18.0);
@@ -1496,6 +1562,74 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             }
         }
     }
+    if merged {
+        let left_w = (f.x - left_start).max(0.0);
+        if !ctx.alone || !crate::overlay::pill_passive(st, ctx.monitor) {
+            if let (Some(ui), Some(whole)) = (&mut f.ui, whole(st, Island::Pill, ctx.monitor)) {
+                let r = rect(left_start, 0.0, left_w, f.h);
+                let s = ui.spot(r, &whole.0, f.h / 2.0, whole.1);
+                s.alt = Act::Open(What::Menu(Menu::Bar));
+                s.detail = detail(st, Island::Pill, ctx.monitor);
+                s.take = match st.pill(ctx.monitor) {
+                    Pill::Shot => st.shot.map(|s| s.id),
+                    Pill::Clip => st.clip.map(|c| c.id),
+                    _ => None,
+                };
+            }
+        }
+        f.add(1.0, |ui, r| ui.p.fill(rect(r.x, (r.h - 20.0) / 2.0, 1.0, 20.0), 0.5, c.line));
+        f.gap(4.0);
+        status_compact(f, st, ctx.monitor, !ctx.alone || !crate::overlay::pill_passive(st, ctx.monitor));
+    }
+}
+
+fn status_compact(f: &mut Flow, st: &State, monitor: isize, interactive: bool) {
+    let c = f.c;
+    let day = Date::of(st.now);
+    let from = f.x;
+    let mut parts = vec![];
+    f.gap(7.0);
+    if let Some(w) = &st.weather {
+        let deg = degrees(st, w.temp);
+        parts.push(deg.clone());
+        f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
+        f.gap(4.0);
+        f.text(&deg, 13.0, 600, c.text);
+        f.gap(14.0);
+    }
+    parts.push(format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume)));
+    if !st.in_use.microphone.is_empty() {
+        f.icon(g::MIC, 13.0, c.warn);
+        f.gap(6.0);
+    }
+    if !st.in_use.camera.is_empty() {
+        f.icon(g::CAMERA, 13.0, c.good);
+        f.gap(6.0);
+    }
+    f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
+    f.gap(7.0);
+    f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
+    if let Some(b) = &st.battery {
+        f.gap(7.0);
+        f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
+    }
+    f.gap(14.0);
+    parts.push(smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now)));
+    if st.pill(monitor) == Pill::Idle {
+        f.text(&format!("{} {}", smooth_core::i18n::weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
+        f.gap(6.0);
+    }
+    f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
+    f.gap(7.0);
+    if interactive {
+        if let Some(ui) = &mut f.ui {
+            let r = rect(from, 4.0, f.x - from, f.h - 8.0);
+            let s = ui.spot(r, tr("Quick settings"), 16.0, Act::Toggle(What::Quick(Quick::Main)));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.detail = parts.join(", ");
+        }
+    }
+    f.gap(6.0);
 }
 
 /// The same on an upright bar, where there is room for a sign and a number below it. What only comes for a moment is as
@@ -1605,6 +1739,7 @@ fn brief(f: &mut Flow, st: &State, what: Pill) {
         }
         Pill::Hint => sign(f, st.hint.as_ref().map_or(g::BELL, |h| h.glyph)),
         Pill::Shot => sign(f, g::CAMERA),
+        Pill::Clip => sign(f, g::PASTE),
         Pill::Code => sign(f, g::KEY),
     }
 }
@@ -1692,6 +1827,150 @@ pub fn code(ui: &mut Ui) {
     let b = a.cut_bottom(38.0);
     let (gl, l) = if k.copied { (g::CHECK, tr("Copied")) } else { (g::COPY, tr("Copy")) };
     ui.button(b, Some(gl), l, if k.copied { Kind::Normal } else { Kind::Primary }, Act::CopyCode);
+}
+
+// custom: spotify_lyrics
+fn draw_lyric(ui: &mut Ui, r: Rect, lyric: &LyricView, accent: Color, c: Palette) {
+    let now = std::time::Instant::now();
+    let t = lyric.changed_at.map_or(1.0, |at| (at.elapsed().as_secs_f32() * 1000.0 / LYRIC_TRANSITION_MS).clamp(0.0, 1.0));
+    let ease = 1.0 - (1.0 - t).powi(3);
+    // Leave generous vertical/horizontal room so spring lift and 8px dual-halo glow are never clipped.
+    let clip = rect(r.x - 8.0, 0.0, r.w + 16.0, r.h);
+    ui.p.clip(clip);
+
+    // Outgoing line: slide up, fade out, slight scale down, defocus blur 0 -> LYRIC_BLUR_MAX_PX.
+    if t < 1.0 {
+        if let Some(prev) = &lyric.prev {
+            let alpha = (1.0 - ease).clamp(0.0, 1.0);
+            let blur = LYRIC_BLUR_MAX_PX * ease;
+            let scale = 1.0 - 0.04 * ease;
+            let y = r.y - LYRIC_SLIDE_PX * ease;
+            let pr = rect(r.x, y, r.w, r.h);
+            ui.p.with_blur(pr, blur, alpha * 0.85, scale, |p| {
+                let col = c.text.alpha(if blur < 0.15 { alpha * 0.85 } else { 1.0 });
+                let w = p.measure(prev, LYRIC_SIZE, LYRIC_WEIGHT).ceil() + 4.0;
+                p.text(prev, rect(pr.x, pr.y, w.max(pr.w), pr.h), Ui::style(LYRIC_SIZE, LYRIC_WEIGHT, col, Align::Left));
+            });
+        }
+    }
+
+    // Incoming / active line: slide up from below, fade in, scale 0.97 -> 1.0, defocus blur max -> 0.
+    if let Some(text) = &lyric.text {
+        let alpha = ease.clamp(0.0, 1.0);
+        let blur = LYRIC_BLUR_MAX_PX * (1.0 - ease);
+        let line_scale = 0.97 + 0.03 * ease;
+        let y = r.y + LYRIC_SLIDE_PX * (1.0 - ease);
+        let lr = rect(r.x, y, r.w, r.h);
+        let glow_col = accent.mix(c.text, 0.55);
+
+        if lyric.words.is_empty() {
+            // LineSynced (LRCLIB / plain TTML): smooth horizontal scroll when wider than pill so no "..." truncation.
+            ui.p.with_blur(lr, blur, alpha, line_scale, |p| {
+                let col = c.text.alpha(if blur < 0.15 { alpha } else { 1.0 });
+                let total_w = p.measure(text, LYRIC_SIZE, LYRIC_WEIGHT).ceil();
+                let (draw_x, draw_w) = if total_w > lr.w {
+                    let dur = (lyric.line_end_ms - lyric.line_start_ms).max(1000) as f32;
+                    let raw_p = ((lyric.now_ms as f32 - lyric.line_start_ms as f32) / dur).clamp(0.0, 1.0);
+                    let s = ((raw_p - 0.12) / 0.76).clamp(0.0, 1.0);
+                    let ease_s = s * s * (3.0 - 2.0 * s);
+                    let scroll_x = (total_w - lr.w + 8.0) * ease_s;
+                    (lr.x - scroll_x, total_w + 16.0)
+                } else {
+                    (lr.x, lr.w)
+                };
+                p.text(text, rect(draw_x, lr.y, draw_w, lr.h), Ui::style(LYRIC_SIZE, LYRIC_WEIGHT, col, Align::Left));
+            });
+        } else {
+            // WordSynced: measure cumulative word offsets (preserving inter-word spaces & subpixel alignment).
+            let mut prefix = String::new();
+            let mut xs = Vec::with_capacity(lyric.words.len());
+            let mut ws = Vec::with_capacity(lyric.words.len());
+            let mut cur_x = 0.0f32;
+            for w in &lyric.words {
+                let before = cur_x;
+                prefix.push_str(&w.text);
+                let after = ui.p.measure(&prefix, LYRIC_SIZE, LYRIC_WEIGHT);
+                let span_w = (after - before).max(0.0);
+                xs.push(before);
+                ws.push(span_w);
+                cur_x = after;
+            }
+            let total_w = cur_x.ceil();
+            // Same calm smoothstep camera pan as LineSynced so long word-synced lines don't whip past.
+            let scroll_x = if total_w > r.w {
+                let dur = (lyric.line_end_ms - lyric.line_start_ms).max(1000) as f32;
+                let raw_p = ((lyric.now_ms as f32 - lyric.line_start_ms as f32) / dur).clamp(0.0, 1.0);
+                let s = ((raw_p - 0.10) / 0.80).clamp(0.0, 1.0);
+                let ease_s = s * s * (3.0 - 2.0 * s);
+                (total_w - r.w + 8.0) * ease_s
+            } else {
+                0.0
+            };
+
+            // Layer 3: Dual-halo bloom (outer wide + inner tight) cached as GPU/D2D Gaussian-blurred glyph bitmaps.
+            // Skip during heavy line defocus blur so we never nest BeginDraw() on the shared scratch DC.
+            if blur < 0.15 {
+                for (i, w) in lyric.words.iter().enumerate() {
+                    if lyric.now_ms < w.start_ms {
+                        continue;
+                    }
+                    let wx = r.x + xs[i] - scroll_x;
+                    if wx + ws[i] < r.x - 16.0 || wx > r.right() + 16.0 {
+                        continue;
+                    }
+                    let dur_ms = w.end_ms.saturating_sub(w.start_ms) as f32;
+                    let dur_weight = ((dur_ms - LYRIC_GLOW_MIN_DUR_MS) / LYRIC_GLOW_RAMP_MS).clamp(0.15, 1.0);
+                    let (outer_env, inner_env) = if lyric.now_ms <= w.end_ms {
+                        let p = ((lyric.now_ms - w.start_ms) as f32 / dur_ms.max(1.0)).clamp(0.0, 1.0);
+                        let e = (std::f32::consts::PI * p).sin().max(0.0);
+                        (e, e)
+                    } else {
+                        let dt = (lyric.now_ms - w.end_ms) as f32;
+                        if dt > LYRIC_GLOW_TAIL_MS {
+                            continue;
+                        }
+                        // Inner halo lingers slightly longer on decay for Apple-Music-like shimmer.
+                        ((-dt / (LYRIC_GLOW_TAIL_MS * 0.45)).exp(), (-dt / (LYRIC_GLOW_TAIL_MS * 0.72)).exp())
+                    };
+                    let anim = lyric.word_anims.get(i);
+                    let lift = anim.map_or(0.0, |a| a.lift.value(now));
+                    let sc = anim.map_or(1.0, |a| a.scale.value(now));
+                    let vis_w = ui.p.measure(w.text.trim_end(), LYRIC_SIZE, LYRIC_WEIGHT).max(1.0);
+                    let wr = rect(wx, y, vis_w, r.h);
+                    ui.p.text_glow(&w.text, wr, LYRIC_SIZE, LYRIC_WEIGHT, glow_col, LYRIC_GLOW_OUTER_R, LYRIC_GLOW_OUTER_ALPHA * dur_weight * outer_env * alpha, lift, sc);
+                    ui.p.text_glow(&w.text, wr, LYRIC_SIZE, LYRIC_WEIGHT, glow_col, LYRIC_GLOW_INNER_R, LYRIC_GLOW_INNER_ALPHA * dur_weight * inner_env * alpha, lift, sc);
+                }
+            }
+
+            // Layers 1 & 2: Per-word spring lift/scale + single-pass soft-edge linear gradient wipe.
+            let lit_style = Ui::style(LYRIC_SIZE, LYRIC_WEIGHT, c.text.alpha(if blur < 0.15 { alpha } else { 1.0 }), Align::Left);
+            let dim_col = c.text.alpha(LYRIC_UNLIT_ALPHA * if blur < 0.15 { alpha } else { 1.0 });
+            ui.p.with_blur(lr, blur, alpha, line_scale, |p| {
+                for (i, w) in lyric.words.iter().enumerate() {
+                    let wx = r.x + xs[i] - scroll_x;
+                    if wx + ws[i] < r.x - 16.0 || wx > r.right() + 16.0 {
+                        continue;
+                    }
+                    let vis_w = p.measure(w.text.trim_end(), LYRIC_SIZE, LYRIC_WEIGHT).max(1.0);
+                    let feather = (vis_w * LYRIC_FEATHER_RATIO).clamp(LYRIC_FEATHER_MIN_PX, LYRIC_FEATHER_MAX_PX);
+                    let dur_ms = w.end_ms.saturating_sub(w.start_ms) as f32;
+                    let wipe_x = if lyric.now_ms < w.start_ms {
+                        -feather
+                    } else if lyric.now_ms >= w.end_ms {
+                        vis_w + feather
+                    } else {
+                        let prog = ((lyric.now_ms - w.start_ms) as f32 / dur_ms.max(1.0)).clamp(0.0, 1.0);
+                        -feather * 0.5 + (vis_w + feather) * prog
+                    };
+                    let anim = lyric.word_anims.get(i);
+                    let lift = anim.map_or(0.0, |a| a.lift.value(now));
+                    let sc = anim.map_or(1.0, |a| a.scale.value(now));
+                    p.text_wiped(&w.text, rect(wx, y, vis_w, r.h), lit_style.clone(), dim_col, wipe_x, feather, lift, sc);
+                }
+            });
+        }
+    }
+    ui.p.unclip();
 }
 
 #[cfg(test)]

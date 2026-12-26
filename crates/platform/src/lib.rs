@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod copilot;
 mod counters;
 pub mod desks;
+pub mod desktop; // custom: show_desktop
 pub mod downloads;
 pub mod drives;
 pub mod files;
@@ -23,6 +24,7 @@ pub mod indicator;
 pub mod jumps;
 pub mod keyboard;
 pub mod keys;
+pub mod lyrics; // custom: spotify_lyrics
 pub mod media;
 pub mod net;
 pub mod night;

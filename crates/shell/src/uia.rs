@@ -82,6 +82,7 @@ fn surface_no(s: Slot) -> usize {
         Slot::Pop => 3,
         Slot::Note => 4,
         Slot::Bar(i) => 5 + Island::ALL.iter().position(|x| *x == i).unwrap_or(0),
+        Slot::Desktop => 0, // custom: show_desktop
     }
 }
 fn encode(s: Slot, p: Place) -> usize {

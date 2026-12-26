@@ -37,6 +37,7 @@ pub struct Win {
     pub pid: u32,
     pub minimized: bool,
     pub monitor: isize,
+    pub size: (i32, i32),
 }
 
 #[derive(Clone)]
@@ -215,7 +216,8 @@ impl Lister {
                 }
                 let o = owners.entry(id(h)).or_insert_with(|| owner_of(h)).clone();
                 let monitor = monitor_of(id(h));
-                Some((Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: minimized(id(h)), monitor }, aside))
+                let min = minimized(id(h));
+                Some((Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: min, monitor, size: window_size(h, min) }, aside))
             })
             .collect();
         let live: std::collections::HashSet<isize> = out.iter().map(|w| w.0.hwnd).collect();
@@ -242,6 +244,33 @@ pub fn icon(h: isize) -> Option<Pixels> {
 
 pub fn monitor_of(h: isize) -> isize {
     id_of(unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST) })
+}
+
+fn window_size(h: HWND, minimized: bool) -> (i32, i32) {
+    unsafe {
+        if !minimized {
+            let mut r = RECT::default();
+            let ok = DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, std::mem::size_of::<RECT>() as u32).is_ok()
+                || GetWindowRect(h, &mut r).is_ok();
+            if ok {
+                return ((r.right - r.left).max(0), (r.bottom - r.top).max(0));
+            }
+            return (0, 0);
+        }
+        let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(h, &mut p).is_ok() {
+            if p.flags.contains(WPF_RESTORETOMAXIMIZED) {
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                    let w = mi.rcWork;
+                    return ((w.right - w.left).max(0), (w.bottom - w.top).max(0));
+                }
+            }
+            let rc = p.rcNormalPosition;
+            return ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0));
+        }
+        (0, 0)
+    }
 }
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
@@ -315,6 +344,24 @@ pub fn activate(h: isize) {
         }
     }
     front(h);
+}
+/// Bring a window to the front during an OLE drag-and-drop without sending synthetic mouse input.
+pub fn raise_for_drag(h: isize) {
+    unsafe {
+        let w = hwnd(h);
+        if IsIconic(w).as_bool() {
+            let _ = ShowWindowAsync(w, SW_RESTORE);
+        } else {
+            let _ = ShowWindowAsync(w, SW_SHOWNA);
+        }
+        let target = GetLastActivePopup(w);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if GetForegroundWindow() != target && GetForegroundWindow() != w {
+            SwitchToThisWindow(w, true);
+        }
+    }
 }
 /// Give it the keyboard, whatever state it is in.
 pub fn front(h: isize) {

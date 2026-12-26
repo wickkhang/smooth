@@ -344,6 +344,28 @@ fn r(v: Rect) -> D2D_RECT_F {
 fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
+// custom: spotify_lyrics
+fn word_transform(cx: f32, cy: f32, lift: f32, scale: f32) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: scale,
+        M12: 0.0,
+        M21: 0.0,
+        M22: scale,
+        M31: cx - cx * scale,
+        M32: cy - cy * scale + lift,
+    }
+}
+// custom: spotify_lyrics
+fn mul_m3x2(a: Matrix3x2, b: Matrix3x2) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: a.M11 * b.M11 + a.M12 * b.M21,
+        M12: a.M11 * b.M12 + a.M12 * b.M22,
+        M21: a.M21 * b.M11 + a.M22 * b.M21,
+        M22: a.M21 * b.M12 + a.M22 * b.M22,
+        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
+    }
+}
 
 impl<'a> Painter<'a> {
     pub(crate) fn new(dc: &'a ID2D1DeviceContext, gfx: &'a Gfx, base: Matrix3x2, scale: f32, size: (f32, f32)) -> Self {
@@ -583,6 +605,211 @@ impl<'a> Painter<'a> {
             self.dc.DrawTextLayout(v2(at.x, at.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | clip);
         }
     }
+    // custom: spotify_lyrics
+    /// Single-pass soft-edge gradient wipe (lit on the left, `dim` on the right) with subpixel lift & scale.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_wiped(&self, s: &str, a: Rect, t: TextStyle, dim: Color, wipe_x: f32, feather: f32, lift: f32, scale: f32) {
+        if s.is_empty() || a.w <= 0.0 || !self.sees(a.inset(-16.0, -16.0)) {
+            return;
+        }
+        unsafe {
+            let sh = &self.gfx.shared;
+            let Ok(f) = sh.format(t.size, t.weight, t.align, false, false, false) else { return };
+            let utf: Vec<u16> = s.encode_utf16().collect();
+            let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w + 16.0, a.h) else { return };
+            let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
+            let half = feather.max(0.5) * 0.5;
+            let brush: Option<ID2D1Brush> = if wipe_x - half >= a.w {
+                self.brush(t.color).and_then(|b| b.cast().ok())
+            } else if wipe_x + half <= 0.0 {
+                self.brush(dim).and_then(|b| b.cast().ok())
+            } else {
+                self.gradient(&[(0.0, t.color), (1.0, dim)], (a.x + wipe_x - half, a.y), (a.x + wipe_x + half, a.y)).and_then(|b| b.cast().ok())
+            };
+            let Some(brush) = brush else { return };
+            let local = word_transform(a.cx(), a.cy(), lift, scale);
+            let combined = mul_m3x2(local, self.base);
+            self.dc.SetTransform(&combined);
+            self.dc.DrawTextLayout(v2(a.x, a.y), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            self.dc.SetTransform(&self.base);
+        }
+    }
+    // custom: spotify_lyrics
+    /// Cached Direct2D Gaussian-blurred glyph halo for a word (baked once per word/tier/color).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_glow(&self, s: &str, a: Rect, size: f32, weight: u16, col: Color, sigma: f32, alpha: f32, lift: f32, scale: f32) {
+        if s.is_empty() || alpha <= 0.005 || sigma <= 0.1 || a.w <= 0.0 {
+            return;
+        }
+        let gen = self.gfx.generation();
+        let pack = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let col_key = (pack(col.r) << 24) | (pack(col.g) << 16) | (pack(col.b) << 8) | pack(col.a);
+        let key = (s.to_string(), (size * 100.0) as u32, weight, (sigma * 10.0) as u32, col_key);
+        let (bmp, pad) = {
+            let mut cache = self.gfx.lyric_cache.borrow_mut();
+            if cache.gen != gen {
+                *cache = crate::gfx::LyricCache { gen, ..Default::default() };
+            }
+            if let Some((b, p)) = cache.glow.get(&key) {
+                (b.clone(), *p)
+            } else {
+                let pad = (sigma * 3.0).ceil().max(4.0);
+                let Some(baked) = self.bake_glow(&mut cache, s, a.w, a.h, size, weight, col, sigma, pad) else { return };
+                if cache.glow.len() >= 64 {
+                    cache.glow.clear();
+                }
+                cache.glow.insert(key, (baked.clone(), pad));
+                (baked, pad)
+            }
+        };
+        unsafe {
+            let local = word_transform(a.cx(), a.cy(), lift, scale);
+            let combined = mul_m3x2(local, self.base);
+            self.dc.SetTransform(&combined);
+            let dst = r(rect(a.x - pad, a.y - pad, a.w + pad * 2.0, a.h + pad * 2.0));
+            self.dc.DrawBitmap(&bmp, Some(&dst), alpha.clamp(0.0, 1.0), D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            self.dc.SetTransform(&self.base);
+        }
+    }
+    // custom: spotify_lyrics
+    #[allow(clippy::too_many_arguments)]
+    fn bake_glow(&self, cache: &mut crate::gfx::LyricCache, s: &str, w: f32, h: f32, size: f32, weight: u16, col: Color, sigma: f32, pad: f32) -> Option<ID2D1Bitmap1> {
+        unsafe {
+            let dev = self.gfx.d2d_device();
+            if cache.dc.is_none() {
+                cache.dc = dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).ok();
+            }
+            let dc = cache.dc.as_ref()?;
+            let k = self.scale;
+            let pw = ((w + pad * 2.0) * k).ceil().max(1.0) as u32;
+            let ph = ((h + pad * 2.0) * k).ceil().max(1.0) as u32;
+            let fmt = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+            let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: fmt, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
+            let raw = dc.CreateBitmap(D2D_SIZE_U { width: pw, height: ph }, None, 0, &props).ok()?;
+            let out = dc.CreateBitmap(D2D_SIZE_U { width: pw, height: ph }, None, 0, &props).ok()?;
+
+            dc.SetTarget(&raw);
+            dc.BeginDraw();
+            dc.Clear(None);
+            dc.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let sh = &self.gfx.shared;
+            let f = sh.format(size, weight, Align::Left, false, false, false).ok()?;
+            let utf: Vec<u16> = s.encode_utf16().collect();
+            let l = sh.dwrite.CreateTextLayout(&utf, &f, w + 8.0, h).ok()?;
+            let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
+            let b = dc.CreateSolidColorBrush(&c(col.alpha(1.0)), None).ok()?;
+            dc.DrawTextLayout(v2(pad, pad), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            dc.EndDraw(None, None).ok()?;
+
+            let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok()?;
+            blur.SetInput(0, Some(&raw.cast::<ID2D1Image>().ok()?), true);
+            let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &(sigma * k).to_ne_bytes());
+            let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0.to_ne_bytes());
+            let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_BORDER_MODE_SOFT.0.to_ne_bytes());
+            let blur_img = blur.GetOutput().ok()?;
+
+            dc.SetTarget(&out);
+            dc.BeginDraw();
+            dc.Clear(None);
+            dc.SetTransform(&Matrix3x2::identity());
+            dc.DrawImage(&blur_img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.EndDraw(None, None).ok()?;
+            dc.SetTarget(None);
+            Some(out)
+        }
+    }
+    // custom: spotify_lyrics
+    /// Draw into a reusable offscreen scratch bitmap, apply Gaussian blur when `sigma >= 0.15`,
+    /// and composite back with `alpha` and `scale`. Skips offscreen work when sharp.
+    pub fn with_blur(&self, a: Rect, sigma: f32, alpha: f32, scale: f32, draw: impl FnOnce(&mut Painter)) {
+        if alpha <= 0.005 {
+            return;
+        }
+        if sigma < 0.15 {
+            let local = word_transform(a.cx(), a.cy(), 0.0, scale);
+            let combined = mul_m3x2(local, self.base);
+            let mut sub = Painter::new(self.dc, self.gfx, combined, self.scale, self.size);
+            sub.seen = self.seen;
+            draw(&mut sub);
+            drop(sub);
+            unsafe { self.dc.SetTransform(&self.base) };
+            return;
+        }
+        let gen = self.gfx.generation();
+        let pad = (sigma * 3.0).ceil().max(4.0);
+        let k = self.scale;
+        let pw = ((a.w + pad * 2.0) * k).ceil().max(1.0) as u32;
+        let ph = ((a.h + pad * 2.0) * k).ceil().max(1.0) as u32;
+        let bmp_out = unsafe {
+            let mut cache = self.gfx.lyric_cache.borrow_mut();
+            if cache.gen != gen {
+                *cache = crate::gfx::LyricCache { gen, ..Default::default() };
+            }
+            if cache.dc.is_none() {
+                cache.dc = self.gfx.d2d_device().CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).ok();
+            }
+            let Some(dc) = cache.dc.clone() else { return };
+            let ensure = |slot: &mut Option<(u32, u32, ID2D1Bitmap1)>| -> Option<ID2D1Bitmap1> {
+                if let Some((cw, ch, b)) = slot {
+                    if *cw >= pw && *ch >= ph {
+                        return Some(b.clone());
+                    }
+                }
+                let nw = pw.max(slot.as_ref().map_or(0, |s| s.0));
+                let nh = ph.max(slot.as_ref().map_or(0, |s| s.1));
+                let fmt = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+                let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: fmt, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
+                let b = dc.CreateBitmap(D2D_SIZE_U { width: nw, height: nh }, None, 0, &props).ok()?;
+                *slot = Some((nw, nh, b.clone()));
+                Some(b)
+            };
+            let (Some(raw), Some(out)) = (ensure(&mut cache.scratch_a), ensure(&mut cache.scratch_b)) else { return };
+            drop(cache);
+
+            dc.SetTarget(&raw);
+            dc.BeginDraw();
+            dc.Clear(None);
+            let base = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: (pad - a.x) * k, M32: (pad - a.y) * k };
+            let mut p = Painter::new(&dc, self.gfx, base, k, (a.x + a.w + pad, a.y + a.h + pad));
+            p.seen = rect(a.x - pad, a.y - pad, a.w + pad * 2.0, a.h + pad * 2.0);
+            draw(&mut p);
+            drop(p);
+            if dc.EndDraw(None, None).is_err() {
+                return;
+            }
+
+            let Ok(blur) = dc.CreateEffect(&CLSID_D2D1GaussianBlur) else { return };
+            let Ok(img) = raw.cast::<ID2D1Image>() else { return };
+            blur.SetInput(0, Some(&img), true);
+            let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &(sigma * k).to_ne_bytes());
+            let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0.to_ne_bytes());
+            let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_BORDER_MODE_SOFT.0.to_ne_bytes());
+            let Ok(blur_img) = blur.GetOutput() else { return };
+
+            dc.SetTarget(&out);
+            dc.BeginDraw();
+            dc.Clear(None);
+            dc.SetTransform(&Matrix3x2::identity());
+            let src = D2D_RECT_F { left: 0.0, top: 0.0, right: pw as f32, bottom: ph as f32 };
+            dc.DrawImage(&blur_img, None, Some(&src), D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            let ok = dc.EndDraw(None, None).is_ok();
+            dc.SetTarget(None);
+            if !ok {
+                return;
+            }
+            out
+        };
+        unsafe {
+            let local = word_transform(a.cx(), a.cy(), 0.0, scale);
+            let combined = mul_m3x2(local, self.base);
+            self.dc.SetTransform(&combined);
+            let src = D2D_RECT_F { left: 0.0, top: 0.0, right: pw as f32, bottom: ph as f32 };
+            let dst = r(rect(a.x - pad, a.y - pad, a.w + pad * 2.0, a.h + pad * 2.0));
+            self.dc.DrawBitmap(&bmp_out, Some(&dst), alpha.clamp(0.0, 1.0), D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+            self.dc.SetTransform(&self.base);
+        }
+    }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
         self.gfx.shared.measured(s, size, weight, None, self.zero()).0
     }
@@ -666,6 +893,37 @@ impl<'a> Painter<'a> {
         let k = (a.w / b.w as f32).min(a.h / b.h as f32);
         let to = r(self.at(a).center(b.w as f32 * k, b.h as f32 * k));
         unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
+    }
+    /// Draw a group with per-item scale, vertical offset, and opacity (using a D2D1 layer).
+    /// Skips drawing when `opacity <= 0.005`, and draws directly with zero overhead when settled.
+    pub fn with_item_transform(&mut self, center: (f32, f32), offset_y: f32, scale: f32, opacity: f32, f: impl FnOnce(&mut Painter)) {
+        if opacity <= 0.005 {
+            return;
+        }
+        if (opacity - 1.0).abs() < 0.002 && (scale - 1.0).abs() < 0.001 && offset_y.abs() < 0.05 {
+            f(self);
+            return;
+        }
+        unsafe {
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F { left: f32::NEG_INFINITY, top: f32::NEG_INFINITY, right: f32::INFINITY, bottom: f32::INFINITY },
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: opacity.clamp(0.0, 1.0),
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.PushLayer(&params, None);
+            let local = word_transform(center.0, center.1, offset_y, scale);
+            let combined = mul_m3x2(local, self.base);
+            let mut sub = Painter::new(self.dc, self.gfx, combined, self.scale, self.size);
+            sub.seen = self.seen;
+            f(&mut sub);
+            drop(sub);
+            self.dc.PopLayer();
+            self.dc.SetTransform(&self.base);
+        }
     }
     /// Draw inside `r` as if it were a painter of its own.
     pub fn inner(&mut self, r: Rect, draw: impl FnOnce(&mut Painter)) {

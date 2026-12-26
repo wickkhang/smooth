@@ -27,15 +27,87 @@ fn abreast(st: &State, ctx: Ctx) -> usize {
     }
 }
 
+pub fn preview_size(w: &Win) -> (f32, f32) {
+    const CHROME_W: f32 = 16.0;
+    const CHROME_H: f32 = 42.0;
+    const TARGET_AREA: f32 = 27_400.0;
+    const MIN_SHOT_W: f32 = 110.0;
+    const MAX_SHOT_W: f32 = 240.0;
+    const MIN_SHOT_H: f32 = 110.0;
+    const MAX_SHOT_H: f32 = 220.0;
+    let aspect = if w.size.0 > 0 && w.size.1 > 0 { (w.size.0 as f32 / w.size.1 as f32).clamp(0.45, 2.4) } else { 16.0 / 9.0 };
+    let mut sw = (TARGET_AREA * aspect).sqrt();
+    let mut sh = sw / aspect;
+    if sw > MAX_SHOT_W {
+        let k = MAX_SHOT_W / sw;
+        sw *= k;
+        sh *= k;
+    }
+    if sh > MAX_SHOT_H {
+        let k = MAX_SHOT_H / sh;
+        sw *= k;
+        sh *= k;
+    }
+    sw = sw.clamp(MIN_SHOT_W, MAX_SHOT_W);
+    sh = sh.clamp(MIN_SHOT_H, MAX_SHOT_H);
+    ((sw + CHROME_W).round(), (sh + CHROME_H).round())
+}
+
+fn window_cards(list: &[&Win], max_row_w: f32, max_cols: usize, proportional: bool) -> (Vec<Rect>, f32, f32) {
+    const GAP: f32 = 6.0;
+    let sizes: Vec<(f32, f32)> = list.iter().map(|w| if proportional { preview_size(w) } else { PREVIEW }).collect();
+    let mut rows: Vec<Vec<(usize, f32, f32)>> = vec![];
+    let mut cur: Vec<(usize, f32, f32)> = vec![];
+    let mut cur_w = 0.0f32;
+    for (i, &(cw, ch)) in sizes.iter().enumerate() {
+        let add_w = if cur.is_empty() { cw } else { GAP + cw };
+        if !cur.is_empty() && (cur.len() >= max_cols || cur_w + add_w > max_row_w) {
+            rows.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+        }
+        let add_w = if cur.is_empty() { cw } else { GAP + cw };
+        cur.push((i, cw, ch));
+        cur_w += add_w;
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    let mut rects = vec![rect(0.0, 0.0, 0.0, 0.0); list.len()];
+    let mut total_w = 0.0f32;
+    let mut y = 0.0f32;
+    for (ri, row) in rows.iter().enumerate() {
+        if ri > 0 {
+            y += GAP;
+        }
+        let row_h = row.iter().map(|r| r.2).fold(0.0f32, f32::max);
+        let mut x = 0.0f32;
+        for (ci, &(idx, cw, ch)) in row.iter().enumerate() {
+            if ci > 0 {
+                x += GAP;
+            }
+            rects[idx] = rect(x, y + ((row_h - ch) / 2.0).round(), cw, ch);
+            x += cw;
+        }
+        total_w = total_w.max(x);
+        y += row_h;
+    }
+    (rects, total_w, y)
+}
+
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
         What::Weather => (400.0, WEATHER + forecast(st, max) as f32 * FORECAST),
         What::Windows(id) => {
-            let n = st.windows_on(id, ctx.monitor).len().max(1);
+            let list = st.windows_on(id, ctx.monitor);
             let most = abreast(st, ctx);
             let keys = if preview_player(st, id).is_some() { TRANSPORT } else { 0.0 };
-            (n.min(most) as f32 * 236.0 + 20.0, (n.div_ceil(most) as f32 * 176.0 + 20.0 + keys).min(max))
+            if list.is_empty() {
+                return (PREVIEW.0 + 26.0, (PREVIEW.1 + 26.0 + keys).min(max));
+            }
+            let max_w = if st.cfg.bar.edge.upright() { (ctx.w - crate::layout::strip(st) - 36.0).max(PREVIEW.0) } else { (ctx.w - 40.0).min(960.0) };
+            let (_, tw, th) = window_cards(&list, max_w, most, st.cfg.custom.proportional_previews);
+            ((tw + 26.0).min(ctx.w - 16.0), (th + 26.0 + keys).min(max))
         }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
@@ -704,10 +776,12 @@ fn app_windows(ui: &mut Ui, id: &str) {
         super::home::transport_keys(ui, keys, p.playing, p.can_prev.then(|| cmd(Button::Previous)), p.can_play_pause.then(|| cmd(toggle)), p.can_next.then(|| cmd(Button::Next)));
     }
     let most = abreast(st, ui.ctx);
-    let rows = list.len().div_ceil(most).max(1);
-    let step = ((area.h - 20.0) / rows as f32).min(176.0);
-    for (n, w) in list.iter().enumerate() {
-        let r = rect(13.0 + (n % most) as f32 * 236.0, 13.0 + (n / most) as f32 * step, PREVIEW.0, step - 6.0);
+    let max_w = if st.cfg.bar.edge.upright() { (ui.ctx.w - crate::layout::strip(st) - 36.0).max(PREVIEW.0) } else { (ui.ctx.w - 40.0).min(960.0) };
+    let (cards, _, th) = window_cards(&list, max_w, most, st.cfg.custom.proportional_previews);
+    let avail_h = (area.h - 26.0).max(1.0);
+    let sy = if th > avail_h { avail_h / th } else { 1.0 };
+    for (w, r) in list.iter().zip(cards) {
+        let r = rect(13.0 + r.x, 13.0 + r.y * sy, r.w, r.h * sy);
         let on = w.hwnd == st.active;
         if on {
             ui.chosen(r, 15.0, 0.18);
@@ -865,7 +939,7 @@ mod tests {
     fn example() -> State {
         let mut st = State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         st.owner.insert(1, "Player".into());
-        st.wins.push(Win { hwnd: 1, title: "Other.exe".into(), aumid: "Player.Id".into(), exe: r"C:\Apps\Player.exe".into(), pid: 1, minimized: false, monitor: 1 });
+        st.wins.push(Win { hwnd: 1, title: "Other.exe".into(), aumid: "Player.Id".into(), exe: r"C:\Apps\Player.exe".into(), pid: 1, minimized: false, monitor: 1, size: (0, 0) });
         for (key, app) in [(1, "Other.exe"), (2, "player.EXE")] {
             st.players.push(Player { key, app: app.into(), playing: key == 1, can_play_pause: true, can_prev: false, can_next: false });
         }
@@ -921,7 +995,7 @@ mod tests {
     #[test]
     fn preview_reserves_one_row_per_app_and_respects_screen_height() {
         let mut st = example();
-        let mut ctx = Ctx { w: 1366.0, h: 768.0, monitor: 1, apps: 1 };
+        let mut ctx = Ctx { w: 1366.0, h: 768.0, monitor: 1, apps: 1, alone: false };
         let what = What::Windows("Player".into());
         let height = size(&st, ctx, &what).1;
         st.cfg.home.media = false;
@@ -938,7 +1012,7 @@ mod tests {
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
         let gfx = smooth_compose::Gfx::new().unwrap();
-        let ctx = Ctx { w: 1920.0, h: 1080.0, monitor: 1, apps: 1 };
+        let ctx = Ctx { w: 1920.0, h: 1080.0, monitor: 1, apps: 1, alone: false };
         let what = What::Windows("Player".into());
         let shown = |st: &State| {
             let (w, h) = size(st, ctx, &what);
@@ -978,5 +1052,18 @@ mod tests {
             source: None,
         });
         assert!(shown(&st).is_empty());
+    }
+
+    #[test]
+    fn preview_matches_window_orientation() {
+        let mk = |size| Win { hwnd: 1, title: "W".into(), aumid: String::new(), exe: String::new(), pid: 1, minimized: false, monitor: 1, size };
+        let wide = preview_size(&mk((1920, 1080)));
+        assert!(wide.0 > wide.1);
+        let tall = preview_size(&mk((600, 1080)));
+        assert!(tall.1 > tall.0);
+        let sq = preview_size(&mk((800, 800)));
+        assert!(((sq.0 - 16.0) - (sq.1 - 42.0)).abs() <= 2.0);
+        let fallback = preview_size(&mk((0, 0)));
+        assert_eq!(fallback, wide);
     }
 }

@@ -99,7 +99,7 @@ fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
 fn brightness_never_controls_a_different_screen() {
     let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
     let mut st = State::new(Default::default(), look);
-    let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0, alone: false };
     st.screens.push(smooth_platform::power::Screen { monitor: 2, level: 0.5 });
     assert!(brightness(&st, ctx).is_none());
     st.screens.push(smooth_platform::power::Screen { monitor: 1, level: 0.3 });
@@ -460,82 +460,158 @@ fn level(ui: &mut Ui, r: Rect, v: f32, text: &str) {
 fn main(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let all = tiles(st, true);
-    let mut area = a.cut_top(tiles_height(all.len(), WIDE));
-    for row in all.chunks(WIDE.0) {
-        // One without a neighbour has the row for itself.
-        for (t, r) in row.iter().zip(area.cut_top(WIDE.1).columns(row.len(), 8.0)) {
-            wide_tile(ui, r, *t);
-        }
-        area.cut_top(8.0);
-    }
-    if let Some(s) = brightness(st, ui.ctx) {
+    let r_wide = a.cut_top(tiles_height(all.len(), WIDE));
+    let r_bright = brightness(st, ui.ctx).map(|s| {
         let r = a.cut_top(38.0);
-        ui.slider(r, s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
-        level(ui, r, s.level, &percent(s.level));
         a.cut_top(10.0);
-    }
-    let mut volume = a.cut_top(38.0);
-    let button = volume.cut_right(38.0);
-    volume.cut_right(6.0);
-    let loud = if st.sound.muted { 0.0 } else { st.sound.volume };
-    ui.slider(volume, loud, Some(volume_glyph(st)), tr("Volume"), Slide::Volume).alt = Act::Open(What::Quick(Quick::Sound));
-    level(ui, volume, loud, &if st.sound.muted { tr("Muted").to_string() } else { percent(loud) });
+        (r, s)
+    });
+    let r_vol = a.cut_top(38.0);
     a.cut_top(10.0);
-
-    let label = tr("Volume mixer");
-    let toggle = ui.icon_button(button, if st.mixer { g::UP } else { g::DOWN }, label, Act::Mixer);
-    toggle.role = Role::Toggle(st.mixer);
-    toggle.tip = Some(label.into());
-
-    // Use the tile area so the volume control and the tray stay under the pointer.
-    let all = small_height(st);
-    let mut area = a.cut_top(all.min((a.h - drives_height(st) - foot_height(st)).max(SMALL.1)));
-    if st.mixer {
-        ui.text(label, area.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-        area.cut_bottom(12.0);
-        ui.out.body = Some((area, session_height(st)));
-    } else if area.h < all - 1.0 {
-        // A low screen has no room for all of them at once.
-        area.cut_bottom(8.0);
-        ui.out.body = Some((area, all - 12.0));
-    } else {
-        small_tiles(ui, area);
-    }
-    for d in drives(st) {
-        drive(ui, a.cut_top(46.0), d);
-        a.cut_top(8.0);
-    }
+    let r_sliders = match r_bright {
+        Some((b, _)) => rect(b.x, b.y, b.w, r_vol.bottom() - b.y),
+        None => r_vol,
+    };
+    let small_all = small_height(st);
+    let r_small = a.cut_top(small_all.min((a.h - drives_height(st) - foot_height(st)).max(SMALL.1)));
+    let ds = drives(st);
+    let r_drives = (!ds.is_empty()).then(|| {
+        let h = ds.len() as f32 * 54.0;
+        a.cut_top(h)
+    });
     let icons = tray(st);
-    if !icons.is_empty() {
-        let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
-        let label = tr("Pin icons");
-        let width = ui.p.measure(label, 13.0, 600) + 40.0;
-        ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
-        ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
-        tray_rows(ui, &mut a, &icons, TRAY_COLS);
+    let r_tray = (!icons.is_empty()).then(|| {
+        let rows = icons.len().div_ceil(TRAY_COLS) as f32;
+        let r = a.cut_top(28.0 + rows * 42.0);
         a.cut_top(8.0);
+        r
+    });
+    let r_foot = a.cut_top(36.0);
+
+    // Compute near->far choreography ranks relative to anchor_local when animating.
+    let active_qf = ui.quick.filter(|q| !(q.open && q.progress >= 0.999));
+    let mut group_rects = vec![r_wide, r_sliders, r_small];
+    if let Some(rd) = r_drives {
+        group_rects.push(rd);
     }
-    let mut foot = a.cut_top(36.0);
-    ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
-    ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
-    ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
-    if let Some(b) = &st.battery {
-        ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, battery_color(b, &c, c.text));
-        foot.cut_left(6.0);
-        let left = b.minutes.map(|m| format!(" · {}", smooth_core::i18n::span(m as i64 * 60))).unwrap_or_default();
-        let text = smooth_core::i18n::percent(b.percent) + &left;
-        let w = ui.p.measure(&text, 12.5, 400) + 2.0;
-        ui.text(&text, foot.cut_left(w), 12.5, 400, c.dim);
-        foot.cut_left(14.0);
+    if let Some(rt) = r_tray {
+        group_rects.push(rt);
     }
-    if let Some(m) = st.in_use.microphone.first() {
-        ui.p.icon(g::MIC, foot.cut_left(20.0), 14.0, c.warn);
-        foot.cut_left(6.0);
-        let name = st.app_name(m);
-        let whole = tr("{} is listening").replace("{}", &name);
-        // Next to the battery there is often only room for the name.
-        ui.text(if ui.p.measure(&whole, 12.5, 400) <= foot.w { &whole } else { &name }, foot, 12.5, 400, c.dim);
+    group_rects.push(r_foot);
+    let total_groups = group_rects.len();
+    let mut ranks = vec![0usize; total_groups];
+    if let Some(qf) = active_qf {
+        let mut order: Vec<(usize, f32)> = group_rects
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| (idx, (r.cx() - qf.anchor_local.0).hypot(r.cy() - qf.anchor_local.1)))
+            .collect();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (rank, (idx, _)) in order.into_iter().enumerate() {
+            ranks[idx] = rank;
+        }
     }
+    let run_group = |ui: &mut Ui, idx: usize, r: Rect, draw: &mut dyn FnMut(&mut Ui)| {
+        if let Some(qf) = active_qf {
+            let (opacity, scale, offset_y) = qf.item_state(ranks[idx], total_groups);
+            ui.with_item_transform((r.cx(), r.cy()), offset_y, scale, opacity, |u| draw(u));
+        } else {
+            draw(ui);
+        }
+    };
+
+    run_group(ui, 0, r_wide, &mut |ui| {
+        let mut area = r_wide;
+        for row in all.chunks(WIDE.0) {
+            // One without a neighbour has the row for itself.
+            for (t, r) in row.iter().zip(area.cut_top(WIDE.1).columns(row.len(), 8.0)) {
+                wide_tile(ui, r, *t);
+            }
+            area.cut_top(8.0);
+        }
+    });
+
+    run_group(ui, 1, r_sliders, &mut |ui| {
+        if let Some((r, s)) = r_bright {
+            ui.slider(r, s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
+            level(ui, r, s.level, &percent(s.level));
+        }
+        let mut volume = r_vol;
+        let button = volume.cut_right(38.0);
+        volume.cut_right(6.0);
+        let loud = if st.sound.muted { 0.0 } else { st.sound.volume };
+        ui.slider(volume, loud, Some(volume_glyph(st)), tr("Volume"), Slide::Volume).alt = Act::Open(What::Quick(Quick::Sound));
+        level(ui, volume, loud, &if st.sound.muted { tr("Muted").to_string() } else { percent(loud) });
+
+        let label = tr("Volume mixer");
+        let toggle = ui.icon_button(button, if st.mixer { g::UP } else { g::DOWN }, label, Act::Mixer);
+        toggle.role = Role::Toggle(st.mixer);
+        toggle.tip = Some(label.into());
+    });
+
+    run_group(ui, 2, r_small, &mut |ui| {
+        // Use the tile area so the volume control and the tray stay under the pointer.
+        let mut area = r_small;
+        let label = tr("Volume mixer");
+        if st.mixer {
+            ui.text(label, area.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+            area.cut_bottom(12.0);
+            ui.out.body = Some((area, session_height(st)));
+        } else if area.h < small_all - 1.0 {
+            // A low screen has no room for all of them at once.
+            area.cut_bottom(8.0);
+            ui.out.body = Some((area, small_all - 12.0));
+        } else {
+            small_tiles(ui, area);
+        }
+    });
+
+    let mut next_idx = 3;
+    if let Some(mut rd) = r_drives {
+        run_group(ui, next_idx, rd, &mut |ui| {
+            for d in ds {
+                drive(ui, rd.cut_top(46.0), d);
+                rd.cut_top(8.0);
+            }
+        });
+        next_idx += 1;
+    }
+
+    if let Some(mut rt) = r_tray {
+        run_group(ui, next_idx, rt, &mut |ui| {
+            let mut heading = rt.cut_top(28.0).inset(4.0, 0.0);
+            let label = tr("Pin icons");
+            let width = ui.p.measure(label, 13.0, 600) + 40.0;
+            ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
+            ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
+            tray_rows(ui, &mut rt, &icons, TRAY_COLS);
+        });
+        next_idx += 1;
+    }
+
+    run_group(ui, next_idx, r_foot, &mut |ui| {
+        let mut foot = r_foot;
+        ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
+        ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
+        ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
+        if let Some(b) = &st.battery {
+            ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, battery_color(b, &c, c.text));
+            foot.cut_left(6.0);
+            let left = b.minutes.map(|m| format!(" · {}", smooth_core::i18n::span(m as i64 * 60))).unwrap_or_default();
+            let text = smooth_core::i18n::percent(b.percent) + &left;
+            let w = ui.p.measure(&text, 12.5, 400) + 2.0;
+            ui.text(&text, foot.cut_left(w), 12.5, 400, c.dim);
+            foot.cut_left(14.0);
+        }
+        if let Some(m) = st.in_use.microphone.first() {
+            ui.p.icon(g::MIC, foot.cut_left(20.0), 14.0, c.warn);
+            foot.cut_left(6.0);
+            let name = st.app_name(m);
+            let whole = tr("{} is listening").replace("{}", &name);
+            // Next to the battery there is often only room for the name.
+            ui.text(if ui.p.measure(&whole, 12.5, 400) <= foot.w { &whole } else { &name }, foot, 12.5, 400, c.dim);
+        }
+    });
 }
 
 /// A click opens it, the button lets go of it.
@@ -934,7 +1010,7 @@ mod tests {
     fn mixer_keeps_volume_and_tray_in_place() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
-        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0, alone: false };
         let closed = size(&st, ctx, Quick::Main);
         st.mixer = true;
         assert_eq!(size(&st, ctx, Quick::Main), closed);

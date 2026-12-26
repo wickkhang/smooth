@@ -560,11 +560,11 @@ pub fn region(input: isize, origin: (i32, i32), boxes: &[(i32, i32, i32, i32, i3
     unsafe {
         let all = CreateRectRgn(0, 0, 0, 0);
         for (l, t, r, b, q) in boxes {
-            let one = CreateRoundRectRgn(*l - ox, *t - oy, *r - ox + 1, *b - oy + 1, *q * 2, *q * 2);
+            let one = if *q > 0 { CreateRoundRectRgn(*l - ox, *t - oy, *r - ox + 1, *b - oy + 1, *q * 2, *q * 2) } else { CreateRectRgn(*l - ox, *t - oy, *r - ox + 1, *b - oy + 1) };
             CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
             let _ = DeleteObject(one.into());
         }
-        SetWindowRgn(hwnd(input), Some(all), false);
+        SetWindowRgn(hwnd(input), Some(all), true);
     }
 }
 pub fn visible(h: isize, on: bool) {

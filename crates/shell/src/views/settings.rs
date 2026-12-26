@@ -36,6 +36,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Ai => (g::BOLT, tr("AI limits")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
+        Page::Custom => (g::SPARK, "Custom"),
         Page::About => (g::INFO, tr("About")),
     }
 }
@@ -483,6 +484,22 @@ fn keys_of(p: Page) -> &'static [&'static str] {
         Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
+        Page::Custom => &[
+            "custom.dynamic_island",
+            "custom.show_desktop",
+            "custom.drag_app_preview",
+            "custom.proportional_previews",
+            "custom.clip_pill",
+            "custom.clip_direct_paste",
+            "custom.spotify_lyrics",
+            "custom.music_apps_only",
+            "custom.lyric_offset_ms",
+            "custom.eq_delay_ms",
+            "custom.liquid_glass",
+            "custom.liquid_glass_sheen",
+            "custom.quick_container_anim",
+            "custom.quick_motion_blur",
+        ],
         Page::About => &["general.updates"],
     }
 }
@@ -519,6 +536,7 @@ fn page_rows(l: &mut List, p: Page) {
         Page::Ai => ai(l),
         Page::Feeds => feeds(l),
         Page::Privacy => privacy(l),
+        Page::Custom => custom(l),
         Page::About => about(l),
     }
 }
@@ -1425,6 +1443,115 @@ fn short_url(u: &str) -> String {
     match u.split_once("://") {
         Some((_, rest)) => format!("{}/…", rest.split('/').next().unwrap_or(rest)),
         None => u.rsplit('\\').next().unwrap_or(u).into(),
+    }
+}
+
+fn custom(l: &mut List) {
+    let cfg = &l.ui.st.cfg;
+    l.section("Bar & Taskbar");
+    l.toggle(
+        "Dynamic Island",
+        "Keep a compact pill with status visible while the bar is hidden",
+        cfg.custom.dynamic_island,
+        |c| c.custom.dynamic_island ^= true,
+    );
+    if cfg.bar.hide == Hide::Never {
+        l.note("Enable auto-hide on the Bar page (When in the way or Always) for Dynamic Island to appear.");
+    }
+    l.toggle(
+        "Show Desktop corner",
+        "Click the far right edge of the bar to toggle the desktop",
+        cfg.custom.show_desktop,
+        |c| c.custom.show_desktop ^= true,
+    );
+    l.toggle(
+        "Drag files onto taskbar apps",
+        "Hover dragged files over an app icon to preview and restore its window",
+        cfg.custom.drag_app_preview,
+        |c| c.custom.drag_app_preview ^= true,
+    );
+    l.toggle(
+        "Proportional window previews",
+        "Match each preview card's aspect ratio to the actual window",
+        cfg.custom.proportional_previews,
+        |c| c.custom.proportional_previews ^= true,
+    );
+
+    l.section("Clipboard & Pill");
+    l.toggle(
+        "Clipboard preview in pill",
+        "Briefly show newly copied items on the pill for quick drag or paste",
+        cfg.custom.clip_pill,
+        |c| c.custom.clip_pill ^= true,
+    );
+    l.toggle(
+        "Click to paste directly",
+        "Clicking an item in Home clipboard pastes it immediately instead of only copying",
+        cfg.custom.clip_direct_paste,
+        |c| c.custom.clip_direct_paste ^= true,
+    );
+
+    l.section("Music & Lyrics");
+    l.toggle(
+        "Synced lyrics",
+        "Show live word/line-synced lyrics and interlude equalizer on the pill",
+        cfg.custom.spotify_lyrics,
+        |c| c.custom.spotify_lyrics ^= true,
+    );
+    l.toggle(
+        "Music apps only in pill",
+        "Ignore browser videos and only show dedicated music players on the pill",
+        cfg.custom.music_apps_only,
+        |c| c.custom.music_apps_only ^= true,
+    );
+    if cfg.custom.spotify_lyrics {
+        if let Some(q) = l.row("Lyrics offset", "Positive shows lyrics earlier, negative later", 230.0) {
+            let ms = cfg.custom.lyric_offset_ms.clamp(-1000, 1000);
+            let slider = rect(q.right() - 198.0, q.cy() - 14.0, 132.0, 28.0);
+            l.ui.slider(slider, (ms + 1000) as f32 / 2000.0, None, "Lyrics offset", Slide::LyricOffset);
+            let color = l.ui.c.text;
+            let label = if ms > 0 { format!("+{ms} ms") } else { format!("{ms} ms") };
+            l.ui.right(&label, rect(q.right() - 62.0, q.y, 62.0, q.h), 12.5, 400, color);
+        }
+    }
+    if let Some(q) = l.row("Equalizer delay", "Smoothing time for music bars (lower is snappier)", 230.0) {
+        let ms = cfg.custom.eq_delay_ms.clamp(0, 120);
+        let slider = rect(q.right() - 198.0, q.cy() - 14.0, 132.0, 28.0);
+        l.ui.slider(slider, ms as f32 / 120.0, None, "Equalizer delay", Slide::EqDelay);
+        let color = l.ui.c.text;
+        l.ui.right(&format!("{ms} ms"), rect(q.right() - 62.0, q.y, 62.0, q.h), 12.5, 400, color);
+    }
+
+    l.section("Visual & Glass");
+    l.toggle(
+        "Apple Liquid Glass",
+        "Crystal blur, refractive edge bezel and Fresnel rim on the pill",
+        cfg.custom.liquid_glass,
+        |c| c.custom.liquid_glass ^= true,
+    );
+    if cfg.custom.liquid_glass {
+        l.toggle(
+            "Cursor specular highlight",
+            "Subtle light reflection following the pointer on the pill",
+            cfg.custom.liquid_glass_sheen,
+            |c| c.custom.liquid_glass_sheen ^= true,
+        );
+    }
+
+    l.section("Motion & Animations");
+    l.toggle(
+        "Control Panel choreography",
+        "Origin-aware morph from the status button with staggered tile motion",
+        cfg.custom.quick_container_anim,
+        |c| c.custom.quick_container_anim ^= true,
+    );
+    if cfg.custom.quick_container_anim {
+        l.toggle(
+            "Motion blur & blur bridge",
+            "Velocity-driven directional blur while opening and closing",
+            cfg.custom.quick_motion_blur,
+            |c| c.custom.quick_motion_blur ^= true,
+        );
     }
 }
 

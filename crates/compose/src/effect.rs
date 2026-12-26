@@ -10,6 +10,7 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::*;
 pub enum Value {
     F32(f32),
     U32(u32),
+    F32Array(Vec<f32>),
 }
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
@@ -26,6 +27,16 @@ impl Effect {
     pub fn blur(source: IGraphicsEffectSource, sigma: f32) -> IGraphicsEffect {
         // Deviation, optimisation (balanced), border (hard: no transparent edge creeping in).
         Effect { id: CLSID_D2D1GaussianBlur, values: vec![Value::F32(sigma), Value::U32(1), Value::U32(1)], source }.into()
+    }
+    pub fn color_matrix(source: IGraphicsEffectSource, matrix: [f32; 20]) -> IGraphicsEffect {
+        // Property 0: Matrix5x4.
+        Effect { id: CLSID_D2D1ColorMatrix, values: vec![Value::F32Array(matrix.to_vec())], source }.into()
+    }
+    pub fn scale_2d(source: IGraphicsEffectSource, sx: f32, sy: f32, cx: f32, cy: f32) -> IGraphicsEffect {
+        // Property 0: InterpolationMode (Linear = 1), Property 1: BorderMode (Hard = 1),
+        // Property 2: TransformMatrix (3x2).
+        let m = vec![sx, 0.0, 0.0, sy, cx * (1.0 - sx), cy * (1.0 - sy)];
+        Effect { id: CLSID_D2D12DAffineTransform, values: vec![Value::U32(1), Value::U32(1), Value::F32Array(m)], source }.into()
     }
 }
 
@@ -52,6 +63,7 @@ impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
         match self.values.get(i as usize) {
             Some(Value::F32(v)) => PropertyValue::CreateSingle(*v)?.cast(),
             Some(Value::U32(v)) => PropertyValue::CreateUInt32(*v)?.cast(),
+            Some(Value::F32Array(v)) => PropertyValue::CreateSingleArray(v)?.cast(),
             None => Err(E_INVALIDARG.into()),
         }
     }
