@@ -1910,6 +1910,8 @@ impl App {
             }
             Key::VolumeUp => self.volume(2),
             Key::VolumeDown => self.volume(-2),
+            Key::MediaPrev => self.last_media_dir = Some((-1, Instant::now())),
+            Key::MediaNext => self.last_media_dir = Some((1, Instant::now())),
             Key::Mute => {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 self.st.sound.muted ^= true;

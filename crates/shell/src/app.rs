@@ -144,6 +144,8 @@ pub enum Tick {
     Answer,
     DesktopPeek, // custom: show_desktop
     Lyric, // custom: spotify_lyrics
+    EqMorph,
+    TrackTx,
     DragHover,
     PillHover,
 }
@@ -305,6 +307,8 @@ pub struct App {
     // custom: spotify_lyrics
     lyrics_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     lyrics_key: Option<(String, String)>,
+    pub(crate) last_media_dir: Option<(i8, Instant)>,
+    track_history: Vec<(String, String)>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
     pub drag_hover: Option<DragHover>,
@@ -520,6 +524,8 @@ impl App {
             // custom: spotify_lyrics
             lyrics_gen,
             lyrics_key: None,
+            last_media_dir: None,
+            track_history: vec![],
             hover: None,
             drag_hover: None,
             drag_on_stash: false,
@@ -902,8 +908,8 @@ impl App {
         }
         // Also during a game: a screen that it covers shows no wave, and the others are still looked at. While the keys of
         // the music are there, the wave is only away for a moment.
-        let wave = self.st.keys.is_some() || self.screens.iter().any(|s| s.has_wave());
-        let dance = self.visible && playing && !self.motion.reduced && !self.st.saving() && wave;
+        let pill_media = self.st.keys.is_some() || self.screens.iter().any(|s| self.st.pill(s.m.id) == Pill::Media);
+        let dance = self.visible && playing && !self.motion.reduced && !self.st.saving() && pill_media;
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
             self.listening = player.clone();
@@ -912,10 +918,10 @@ impl App {
                 audio::listen(app, self.link.post(Msg::Levels));
             } else {
                 audio::stop_listening();
-                self.st.levels = [0.0; os::audio::BANDS];
-                let time = if self.motion.reduced { Duration::from_millis(1) } else { Duration::from_millis(250) };
-                for s in &self.screens {
-                    s.levels(&[0.0; 5], time);
+                if self.motion.reduced || !pill_media {
+                    self.st.levels = [0.0; os::audio::EQ_BINS];
+                } else if self.st.levels.iter().any(|&v| v > 0.005) {
+                    self.later(Tick::EqMorph, os::lyrics::frame_ms());
                 }
             }
         }
@@ -1065,6 +1071,42 @@ impl App {
                 }
             }
             Tick::Lyric => self.sync_lyric(), // custom: spotify_lyrics
+            Tick::EqMorph => {
+                let morph_running = self.st.eq_morph.advance(Instant::now());
+                let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
+                let mut decaying = false;
+                if !playing {
+                    if self.motion.reduced || !self.screens.iter().any(|s| self.st.pill(s.m.id) == Pill::Media) {
+                        self.st.levels = [0.0; os::audio::EQ_BINS];
+                    } else {
+                        for v in &mut self.st.levels {
+                            *v *= 0.74;
+                            if *v < 0.008 {
+                                *v = 0.0;
+                            } else {
+                                decaying = true;
+                            }
+                        }
+                    }
+                }
+                self.dirty |= topic::MEDIA;
+                if morph_running || decaying {
+                    self.later(Tick::EqMorph, os::lyrics::frame_ms());
+                }
+            }
+            Tick::TrackTx => {
+                let done = match &mut self.st.track_tx {
+                    Some(tx) => tx.advance(Instant::now()),
+                    None => true,
+                };
+                if done {
+                    self.st.track_tx = None;
+                    self.dirty |= topic::MEDIA;
+                } else {
+                    self.dirty |= topic::MEDIA;
+                    self.later(Tick::TrackTx, os::lyrics::frame_ms());
+                }
+            }
             Tick::PillHover => self.hover_pill(),
             Tick::DragHover => match self.drag_hover.take() {
                 Some(DragHover::App(mon, id, r)) => {
@@ -1592,11 +1634,16 @@ impl App {
 
     fn track(&mut self, t: Option<media::Track>) {
         let st = &mut self.st;
+        let prev_id = st.track.as_ref().map(|x| (x.artist.clone(), x.title.clone()));
+        let next_id = t.as_ref().map(|x| (x.artist.clone(), x.title.clone()));
+        let prev_cover_bmp = st.cover.as_ref().map(|c| c.1.clone());
+        let mut cover_changed = false;
         match t.as_ref().and_then(|t| t.cover.as_ref()) {
             Some(p) if st.cover.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(&c.0, p)) => {}
             Some(p) => {
                 let tint = smooth_core::color::accent(&p.rgba());
                 st.cover = Some((p.clone(), Bitmap::new(p.w, p.h, p.bgra.clone()), tint));
+                cover_changed = true;
             }
             None => st.cover = None,
         }
@@ -1622,17 +1669,59 @@ impl App {
             st.media_paused_until = None;
         }
         st.silent = t.as_ref().filter(|t| !t.playing).map(|_| st.silent.unwrap_or_else(Instant::now));
+        let track_changed = prev_id.is_some() && next_id.is_some() && prev_id != next_id;
         st.track = t;
         if !playing {
-            st.levels = [0.0; os::audio::BANDS];
-            for s in self.screens.iter().filter(|s| s.has_wave()) {
-                s.levels(&[0.0; os::audio::BANDS], Duration::from_millis(80));
+            st.track_tx = None;
+            if self.motion.reduced {
+                st.levels = [0.0; os::audio::EQ_BINS];
+            } else if st.levels.iter().any(|&v| v > 0.005) {
+                self.later(Tick::EqMorph, os::lyrics::frame_ms());
+            }
+            self.cancel(Tick::TrackTx);
+        } else if track_changed && !self.motion.reduced {
+            let now = Instant::now();
+            let explicit_dir = self
+                .last_media_dir
+                .take()
+                .filter(|(_, at)| now.saturating_duration_since(*at) <= Duration::from_millis(2500))
+                .map(|(d, _)| d);
+            let went_back = next_id.as_ref().is_some_and(|n| self.track_history.last() == Some(n));
+            let dir = explicit_dir.unwrap_or(if went_back { -1 } else { 1 });
+            if dir < 0 {
+                if went_back {
+                    self.track_history.pop();
+                }
+            } else if let Some(prev) = &prev_id {
+                if self.track_history.last() != Some(prev) {
+                    self.track_history.push(prev.clone());
+                    if self.track_history.len() > 32 {
+                        self.track_history.remove(0);
+                    }
+                }
+            }
+            let (prev_artist, prev_title) = prev_id.unwrap_or_default();
+            let fallback = st.pal.accent;
+            let album_col = st.cfg.look.album_colour;
+            let new_cov = st.cover.as_ref().map(|c| (c.0.as_ref(), c.2.filter(|_| album_col)));
+            if let Some(tx) = &mut st.track_tx {
+                tx.interrupt(prev_title, prev_artist, prev_cover_bmp, new_cov, fallback, dir, now);
+            } else {
+                st.track_tx = Some(crate::track_tx::TrackTx::start(prev_title, prev_artist, prev_cover_bmp, new_cov, fallback, dir, now));
+            }
+            self.later(Tick::TrackTx, os::lyrics::frame_ms());
+        } else if cover_changed {
+            let fallback = st.pal.accent;
+            let album_col = st.cfg.look.album_colour;
+            if let (Some(tx), Some(c)) = (&mut st.track_tx, st.cover.as_ref()) {
+                tx.on_artwork_ready(c.0.as_ref(), c.2.filter(|_| album_col), fallback);
             }
         }
         self.dirty |= topic::MEDIA | topic::PILL;
         self.lyrics();
         // custom: spotify_lyrics
         self.on_track_lyrics();
+        self.sync_eq_morph();
         if self.st.track.is_none() && self.panel() == Some(&What::Player) {
             self.close(false);
         }
@@ -1678,12 +1767,8 @@ impl App {
             Msg::Levels(v) => {
                 let playing = st.track.as_ref().is_some_and(|t| t.playing && (!st.cfg.custom.music_apps_only || smooth_core::lyrics::is_music_app(&t.app)));
                 let Some(v) = active_levels(self.listening.is_some(), playing, v) else { return };
-                let ms = st.cfg.custom.eq_delay_ms.clamp(0, 120) as u64;
                 st.levels = v;
-                let flat = v == [0.0; os::audio::BANDS];
-                for s in self.screens.iter().filter(|s| flat || s.has_wave()) {
-                    s.levels(&v, Duration::from_millis(ms.max(1)));
-                }
+                self.dirty |= topic::MEDIA;
             }
             Msg::Sound(mut s) => {
                 let louder = s.stepped.take().and_then(|(exe, v)| Some((st.owner.get(&st.wins.iter().find(|w| w.exe == exe)?.hwnd)?.clone(), v)));
@@ -3846,7 +3931,7 @@ impl App {
             self.lyrics_gen.fetch_add(1, SeqCst);
             self.lyrics_key = None;
             self.st.spotify_lyrics = None;
-            if self.st.lyric.text.is_some() || self.st.lyric.prev.is_some() || self.st.lyric.interlude || self.st.lyric.past_intro {
+            if self.st.lyric.is_active() {
                 self.st.lyric = LyricView::default();
                 self.dirty |= topic::MEDIA;
             }
@@ -3858,7 +3943,7 @@ impl App {
             let gen = self.lyrics_gen.fetch_add(1, SeqCst) + 1;
             self.lyrics_key = Some(key);
             self.st.spotify_lyrics = None;
-            if self.st.lyric.text.is_some() || self.st.lyric.prev.is_some() || self.st.lyric.interlude || self.st.lyric.past_intro {
+            if self.st.lyric.is_active() {
                 self.st.lyric = LyricView::default();
                 self.dirty |= topic::MEDIA;
             }
@@ -3878,20 +3963,26 @@ impl App {
         self.cancel(Tick::Lyric);
         if let (Some(track), Some(lyrics)) = (&self.st.track, &self.st.spotify_lyrics) {
             if self.st.cfg.custom.spotify_lyrics && smooth_core::lyrics::is_spotify(&track.app) {
-                let pos = (track.now() + self.st.cfg.custom.lyric_offset_ms.clamp(-1000, 1000) as f64 / 1000.0).max(0.0);
+                let raw_pos = track.now().max(0.0);
+                let pos = (raw_pos + self.st.cfg.custom.lyric_offset_ms.clamp(-1000, 1000) as f64 / 1000.0).max(0.0);
                 let active = lyrics.active_at(pos);
                 let next_text = active.as_ref().map(|a| a.text.to_owned());
                 let next_now = active.as_ref().map_or(0, |a| a.now_ms);
                 let next_start = active.as_ref().map_or(0, |a| a.start_ms);
                 let next_end = active.as_ref().map_or(0, |a| a.end_ms);
                 let next_past_intro = lyrics.past_intro(pos);
-                let next_interlude = lyrics.is_interlude_at(pos, track.duration);
+                let next_interlude = lyrics.is_interlude_at(raw_pos, pos, track.duration);
+                let next_outro_info = lyrics.is_outro_info_at(raw_pos, pos, track.duration);
                 let spring = (!self.motion.reduced).then_some(Spring::new(bar::LYRIC_SPRING_OMEGA, bar::LYRIC_SPRING_ZETA));
                 let mut changed = false;
 
-                if next_past_intro != self.st.lyric.past_intro || next_interlude != self.st.lyric.interlude {
+                if next_past_intro != self.st.lyric.past_intro
+                    || next_interlude != self.st.lyric.interlude
+                    || next_outro_info != self.st.lyric.outro_info
+                {
                     self.st.lyric.past_intro = next_past_intro;
                     self.st.lyric.interlude = next_interlude;
+                    self.st.lyric.outro_info = next_outro_info;
                     changed = true;
                 }
 
@@ -3951,15 +4042,39 @@ impl App {
                     self.later(Tick::Lyric, frame);
                 } else if track.playing {
                     let next_word = self.st.lyric.words.iter().find(|w| w.start_ms > next_now).map(|w| w.start_ms - next_now);
-                    let delay = next_word.or_else(|| lyrics.next_change_ms(pos)).map(|ms| ms.clamp(20, 2000)).unwrap_or(1000);
+                    let next_evt = lyrics.next_boundary_ms(raw_pos, pos, track.duration);
+                    let delay = match (next_word, next_evt) {
+                        (Some(a), Some(b)) => a.min(b),
+                        (Some(a), None) | (None, Some(a)) => a,
+                        (None, None) => 1000,
+                    }
+                    .clamp(20, 2000);
                     self.later(Tick::Lyric, delay);
                 }
+                self.sync_eq_morph();
                 return;
             }
         }
-        if self.st.lyric.text.is_some() || self.st.lyric.prev.is_some() || self.st.lyric.interlude || self.st.lyric.past_intro {
+        if self.st.lyric.is_active() {
             self.st.lyric = LyricView::default();
             self.dirty |= topic::MEDIA;
+        }
+        self.sync_eq_morph();
+    }
+
+    fn sync_eq_morph(&mut self) {
+        let mode = crate::eq_morph::resolve_media_mode(&self.st);
+        if !self.screens.iter().any(|s| self.st.pill(s.m.id) == Pill::Media) {
+            if self.st.eq_morph.is_active() || self.st.eq_morph.w() > 0.0 {
+                self.st.eq_morph.snap(mode);
+            }
+            return;
+        }
+        if self.st.eq_morph.set_mode(mode, self.motion.reduced, Instant::now()) {
+            self.dirty |= topic::MEDIA;
+            if self.st.eq_morph.is_active() {
+                self.later(Tick::EqMorph, os::lyrics::frame_ms());
+            }
         }
     }
 
@@ -4026,7 +4141,7 @@ fn in_sight<'a>(wins: &'a [wins::Win], behind: &'a [isize]) -> impl Iterator<Ite
     wins.iter().filter(|w| !w.minimized && !behind.contains(&w.hwnd) && !wins::elsewhere(w.hwnd))
 }
 
-fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
+fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::EQ_BINS]) -> Option<[f32; os::audio::EQ_BINS]> {
     (listening && playing).then_some(incoming)
 }
 
@@ -4095,7 +4210,7 @@ mod tests {
     }
     #[test]
     fn stale_levels_after_pause_are_ignored() {
-        let live = [0.7, 0.5, 0.9, 0.4, 0.6];
+        let live = [0.7; os::audio::EQ_BINS];
         assert_eq!(active_levels(true, true, live), Some(live));
         assert_eq!(active_levels(false, false, live), None);
         assert_eq!(active_levels(true, false, live), None);

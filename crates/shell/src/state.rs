@@ -633,6 +633,12 @@ pub struct LyricView {
     pub line_end_ms: i64,
     pub past_intro: bool,
     pub interlude: bool,
+    pub outro_info: bool,
+}
+impl LyricView {
+    pub fn is_active(&self) -> bool {
+        self.text.is_some() || self.prev.is_some() || self.interlude || self.past_intro || self.outro_info
+    }
 }
 pub struct State {
     pub cfg: Config,
@@ -694,12 +700,14 @@ pub struct State {
     pub track: Option<os::media::Track>,
     /// Since when it has been silent.
     pub silent: Option<Instant>,
+    pub track_tx: Option<crate::track_tx::TrackTx>,
     // custom: spotify_lyrics
     pub spotify_lyrics: Option<Arc<smooth_core::lyrics::SyncedLyrics>>,
     pub lyric: LyricView,
+    pub eq_morph: crate::eq_morph::EqMorph,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
-    pub levels: [f32; os::audio::BANDS],
+    pub levels: [f32; os::audio::EQ_BINS],
     pub sound: os::audio::Sound,
     pub mixer: bool,
     pub net: os::net::Net,
@@ -921,12 +929,14 @@ impl State {
             wanted: Default::default(),
             track: None,
             silent: None,
+            track_tx: None,
             // custom: spotify_lyrics
             spotify_lyrics: None,
             lyric: LyricView::default(),
+            eq_morph: crate::eq_morph::EqMorph::default(),
             players: vec![],
             cover: None,
-            levels: Default::default(),
+            levels: [0.0; os::audio::EQ_BINS],
             sound: Default::default(),
             mixer: false,
             net: Default::default(),

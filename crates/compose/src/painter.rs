@@ -951,6 +951,220 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.PopAxisAlignedClip() }
         }
     }
+    /// Clip drawing to a rounded rectangle using a Direct2D geometry layer.
+    pub fn with_rounded_clip(&mut self, a: Rect, radius: f32, draw: impl FnOnce(&mut Painter)) {
+        if a.w <= 0.0 || a.h <= 0.0 {
+            return;
+        }
+        let q = radius.min(a.w / 2.0).min(a.h / 2.0).max(0.0);
+        let rr = D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q };
+        let mask = unsafe {
+            self.gfx
+                .factory
+                .CreateRoundedRectangleGeometry(&rr)
+                .ok()
+                .and_then(|g| g.cast::<ID2D1Geometry>().ok())
+        };
+        let Some(mask) = mask else {
+            draw(self);
+            return;
+        };
+        unsafe {
+            let mut params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: r(a),
+                geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.PushLayer(&params, None);
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+        }
+        let prev = self.seen;
+        let x = prev.x.max(a.x);
+        let y = prev.y.max(a.y);
+        self.seen = rect(x, y, (prev.right().min(a.right()) - x).max(0.0), (prev.bottom().min(a.bottom()) - y).max(0.0));
+        draw(self);
+        self.seen = prev;
+        unsafe { self.dc.PopLayer() };
+    }
+    /// Render a 3-pass phase-locked organic shimmer over a rounded pill using one shared `ID2D1BitmapBrush1`:
+    /// 1) soft body wash, 2) concentric inner edge-bloom strokes, 3) crisp outer rim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shimmer_pill(
+        &self,
+        a: Rect,
+        radius: f32,
+        w: u32,
+        h: u32,
+        fill_bgra: impl FnOnce(&mut [u8]),
+        body_alpha: f32,
+        bloom_strokes: &[(f32, f32)],
+        rim: (f32, f32, f32),
+    ) {
+        if w == 0 || h == 0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let gen = self.gfx.generation();
+        let len = (w as usize) * (h as usize) * 4;
+        let img = {
+            let mut cache = self.gfx.shimmer_cache.borrow_mut();
+            if cache.gen != gen || cache.size != (w, h) {
+                cache.gen = gen;
+                cache.size = (w, h);
+                cache.bmp = None;
+            }
+            if cache.buf.len() != len {
+                cache.buf.resize(len, 0);
+            }
+            fill_bgra(&mut cache.buf);
+            if let Some(bmp) = &cache.bmp {
+                if unsafe { bmp.CopyFromMemory(None, cache.buf.as_ptr() as _, w * 4) }.is_err() {
+                    return;
+                }
+                bmp.clone()
+            } else {
+                let Ok(bmp) = (unsafe {
+                    self.dc.CreateBitmap(
+                        D2D_SIZE_U { width: w, height: h },
+                        Some(cache.buf.as_ptr() as _),
+                        w * 4,
+                        &D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                            ..Default::default()
+                        },
+                    )
+                }) else {
+                    return;
+                };
+                cache.bmp = Some(bmp.clone());
+                bmp
+            }
+        };
+        let q = radius.min(a.w / 2.0).min(a.h / 2.0).max(0.0);
+        let pill_rr = D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q };
+        let transform = Matrix3x2 { M11: a.w / w as f32, M12: 0.0, M21: 0.0, M22: a.h / h as f32, M31: a.x, M32: a.y };
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+        };
+        let bp = D2D1_BRUSH_PROPERTIES { opacity: body_alpha.clamp(0.0, 1.0), transform };
+        unsafe {
+            let Ok(br) = self.dc.CreateBitmapBrush(&img, Some(&props), Some(&bp)) else { return };
+            let mask = self
+                .gfx
+                .factory
+                .CreateRoundedRectangleGeometry(&pill_rr)
+                .ok()
+                .and_then(|g| g.cast::<ID2D1Geometry>().ok());
+            let clipped = if let Some(mask) = mask {
+                let mut params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: r(a),
+                    geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                self.dc.PushLayer(&params, None);
+                std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                true
+            } else {
+                false
+            };
+
+            // Pass 1: Soft interior shimmer wash.
+            if body_alpha > 0.001 {
+                self.dc.FillRoundedRectangle(&pill_rr, &br);
+            }
+
+            // Pass 2: Concentric inner edge-bloom strokes (phase-locked via shared brush).
+            for &(sw, op) in bloom_strokes {
+                if sw <= 0.0 || op <= 0.001 {
+                    continue;
+                }
+                let inset = sw * 0.5;
+                let b = a.inset(inset, inset);
+                if b.w <= 0.0 || b.h <= 0.0 {
+                    continue;
+                }
+                let bq = (q - inset).max(0.0).min(b.w / 2.0).min(b.h / 2.0);
+                br.SetOpacity(op.clamp(0.0, 1.0));
+                self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(b), radiusX: bq, radiusY: bq }, &br, sw, None);
+            }
+
+            // Pass 3: Crisp outer rim highlight (phase-locked via shared brush).
+            let (rw, rinset, rop) = rim;
+            if rw > 0.0 && rop > 0.001 {
+                let b = a.inset(rinset, rinset);
+                if b.w > 0.0 && b.h > 0.0 {
+                    let rq = (q - rinset).max(0.0).min(b.w / 2.0).min(b.h / 2.0);
+                    br.SetOpacity(rop.clamp(0.0, 1.0));
+                    self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(b), radiusX: rq, radiusY: rq }, &br, rw, None);
+                }
+            }
+
+            if clipped {
+                self.dc.PopLayer();
+            }
+        }
+    }
+    /// Draw a grid of colored dots inside `a` using a single reused `ID2D1SolidColorBrush`.
+    pub fn dot_matrix(
+        &self,
+        a: Rect,
+        pitch: f32,
+        size: f32,
+        color_at: impl Fn(u32, u32, u32, u32) -> Option<Color>,
+    ) {
+        if pitch <= 0.0 || size <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let Some(br) = self.brush(Color::WHITE) else { return };
+        let cols = (a.w / pitch).floor().max(1.0) as u32;
+        let rows = (a.h / pitch).floor().max(1.0) as u32;
+        let ox = a.x + (a.w - cols as f32 * pitch) * 0.5 + (pitch - size) * 0.5;
+        let oy = a.y + (a.h - rows as f32 * pitch) * 0.5 + (pitch - size) * 0.5;
+        for gy in 0..rows {
+            let y = oy + gy as f32 * pitch;
+            for gx in 0..cols {
+                let Some(col) = color_at(gx, gy, cols, rows) else { continue };
+                if col.a < 0.02 {
+                    continue;
+                }
+                let x = ox + gx as f32 * pitch;
+                let dot = D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size };
+                unsafe {
+                    br.SetColor(&c(col));
+                    self.dc.FillRectangle(&dot, &br);
+                }
+            }
+        }
+    }
+    /// Draw a batch of rounded equalizer bars `(rect, radius, alpha)` using one reused `ID2D1SolidColorBrush`.
+    pub fn eq_bars(&self, bars: &[(Rect, f32, f32)], col: Color) {
+        if bars.is_empty() {
+            return;
+        }
+        let Some(br) = self.brush(col) else { return };
+        for &(a, radius, alpha) in bars {
+            let a_eff = col.a * alpha;
+            if a_eff < 0.02 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+                continue;
+            }
+            let q = radius.min(a.w * 0.5).min(a.h * 0.5).max(0.0);
+            unsafe {
+                br.SetColor(&c(col.alpha(a_eff)));
+                self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &br);
+            }
+        }
+    }
     /// Black pixels of a rounded, blurred box: the shadow texture.
     pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
         let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };

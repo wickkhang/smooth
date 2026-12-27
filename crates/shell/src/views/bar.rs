@@ -1332,14 +1332,16 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             f.gap(8.0);
             f.add(30.0, |ui, r| {
                 let r = r.center(30.0, 30.0);
-                match &st.cover {
-                    Some(k) => ui.p.image(&k.1, r, 9.0, 1.0),
-                    None => ui.picture(&IconRef::App(t.app.clone()), r),
+                if let Some(tx) = &st.track_tx {
+                    draw_cover_resolve(ui, r, tx, st.cover.as_ref().map(|k| k.1.as_ref()), &t.app);
+                } else {
+                    match &st.cover {
+                        Some(k) => ui.p.image(&k.1, r, 9.0, 1.0),
+                        None => ui.picture(&IconRef::App(t.app.clone()), r),
+                    }
                 }
             });
             f.gap(10.0);
-            let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
-            let shown = w.clamp(60.0, 210.0);
             if let Some(keys) = st.keys.filter(|k| k.monitor == ctx.monitor && st.cfg.pill.keys) {
                 // The keys take the place of the wave, and what else they need from the title. If too little is left of that, all of it.
                 let room = keys.width - COVER;
@@ -1372,25 +1374,52 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                     });
                 }
                 f.x = keys.width;
-            } else if smooth_core::lyrics::is_spotify(&t.app) && st.lyric.interlude && st.lyric.text.is_none() && st.lyric.prev.is_none() {
-                // Mid-song instrumental break: expand the live equalizer to keep exact pill width.
-                // No early `return;` here so Dynamic Island (`merged`) keeps its click spots & compact status.
-                f.gap(2.0);
-                f.add(LYRIC_WIDTH + 40.0, |ui, r| ui.out.wave = Some((r.center(LYRIC_WIDTH + 40.0, 26.0), music_color(st))));
-                f.gap(14.0);
             } else {
-                // custom: spotify_lyrics
-                if smooth_core::lyrics::is_spotify(&t.app) && (st.lyric.text.is_some() || st.lyric.prev.is_some() || st.lyric.past_intro) {
-                    let accent = music_color(st);
-                    f.add(LYRIC_WIDTH, |ui, r| draw_lyric(ui, r, &st.lyric, accent, c));
-                } else if singing(st) {
-                    f.add(LYRIC.min(ctx.w * 0.16), |ui, r| sung(ui, st, t, r));
-                } else {
-                    f.add(shown, |ui, r| song(ui, st, t, r));
-                }
-                f.gap(14.0);
-                f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
-                f.gap(16.0);
+                // custom: eq_morph — single unified 40-bar morph array + dynamic clip + blur-bridge text
+                let mode = crate::eq_morph::resolve_media_mode(st);
+                let w = st.eq_morph.w();
+                let tf = st.eq_morph.text_frame();
+                let meta_w = (f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0).clamp(60.0, 210.0);
+                let content_w = st.eq_morph.content_w(meta_w);
+                let accent = music_color(st);
+                f.add(content_w, |ui, r| {
+                    let (bars, eq_left_x) = crate::eq_morph::bar_layout(w, content_w, r.h, &st.levels);
+                    let clip_w = (eq_left_x - crate::eq_morph::TEXT_EQ_GUARD_PX - r.x).max(0.0);
+                    match mode {
+                        crate::eq_morph::MediaPillMode::LyricsSync => {
+                            if clip_w > 1.0 {
+                                ui.p.clip(rect(r.x, 0.0, clip_w, r.h));
+                                draw_lyric(ui, rect(r.x, r.y, LYRIC_WIDTH.min(clip_w), r.h), &st.lyric, accent, c);
+                                ui.p.unclip();
+                            }
+                        }
+                        crate::eq_morph::MediaPillMode::Metadata => {
+                            if clip_w > 1.0 && (tf.title_vis > 0.01 || tf.artist_vis > 0.01) {
+                                ui.p.clip(rect(r.x, 0.0, clip_w, r.h));
+                                let text_r = rect(r.x, r.y, meta_w, r.h);
+                                if let Some(tx) = &st.track_tx {
+                                    draw_track_text_swap(ui, text_r, tx, &t.title, &t.artist, c, tf.title_vis, tf.artist_vis);
+                                } else if singing(st) && w <= 0.005 && tf.title_vis >= 0.995 && tf.artist_vis >= 0.995 {
+                                    sung(ui, st, t, rect(r.x, r.y, LYRIC.min(ctx.w * 0.16).min(clip_w), r.h));
+                                } else if w <= 0.005 && tf.title_vis >= 0.995 && tf.artist_vis >= 0.995 {
+                                    song(ui, st, t, text_r);
+                                } else {
+                                    draw_eq_morph_text(ui, text_r, &t.title, &t.artist, tf, c);
+                                }
+                                ui.p.unclip();
+                            }
+                        }
+                        crate::eq_morph::MediaPillMode::FullEq => {
+                            // Exiting metadata during 0.0 -> 0.45 expansion (when coming from Metadata, not LyricsSync).
+                            if clip_w > 1.0 && st.eq_morph.lyric_blend() < 0.5 && (tf.title_vis > 0.01 || tf.artist_vis > 0.01) {
+                                ui.p.clip(rect(r.x, 0.0, clip_w, r.h));
+                                draw_eq_morph_text(ui, rect(r.x, r.y, meta_w, r.h), &t.title, &t.artist, tf, c);
+                                ui.p.unclip();
+                            }
+                        }
+                    }
+                    ui.p.eq_bars(&bars, accent);
+                });
             }
         }
         Pill::Timer => {
@@ -1561,8 +1590,9 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             }
         }
     }
+    let media_w = (f.x - left_start).max(0.0);
     if merged {
-        let left_w = (f.x - left_start).max(0.0);
+        let left_w = media_w;
         if !ctx.alone || !crate::overlay::pill_passive(st, ctx.monitor) {
             if let (Some(ui), Some(whole)) = (&mut f.ui, whole(st, Island::Pill, ctx.monitor)) {
                 let r = rect(left_start, 0.0, left_w, f.h);
@@ -1579,6 +1609,35 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
         f.add(1.0, |ui, r| ui.p.fill(rect(r.x, (r.h - 20.0) / 2.0, 1.0, 20.0), 0.5, c.line));
         f.gap(4.0);
         status_compact(f, st, ctx.monitor, !ctx.alone || !crate::overlay::pill_passive(st, ctx.monitor));
+    }
+    if st.pill(ctx.monitor) == Pill::Media {
+        if let (Some(ui), Some(tx)) = (&mut f.ui, &st.track_tx) {
+            let a = ui.p.area();
+            let rad = (a.h / 2.0).min(24.0);
+            let frame = tx.cover_frame();
+            ui.p.with_rounded_clip(a, rad, |p| {
+                p.dot_matrix(
+                    a,
+                    crate::track_tx::CONTENT_DOT_PITCH,
+                    crate::track_tx::CONTENT_DOT_SIZE,
+                    |gx, gy, cols, rows| tx.content_dot_color(&frame, gx, gy, cols, rows),
+                );
+            });
+            ui.p.shimmer_pill(
+                a,
+                rad,
+                crate::track_tx::SHIMMER_W,
+                crate::track_tx::SHIMMER_H,
+                |buf| tx.shimmer_sample(a.w, a.h, buf),
+                crate::track_tx::SHIMMER_BODY_OPACITY,
+                &crate::track_tx::SHIMMER_BLOOM_WIDTHS,
+                (
+                    crate::track_tx::SHIMMER_RIM_WIDTH,
+                    crate::track_tx::SHIMMER_RIM_INSET,
+                    crate::track_tx::SHIMMER_RIM_OPACITY,
+                ),
+            );
+        }
     }
 }
 
@@ -1826,6 +1885,91 @@ pub fn code(ui: &mut Ui) {
     let b = a.cut_bottom(38.0);
     let (gl, l) = if k.copied { (g::CHECK, tr("Copied")) } else { (g::COPY, tr("Copy")) };
     ui.button(b, Some(gl), l, if k.copied { Kind::Normal } else { Kind::Primary }, Act::CopyCode);
+}
+
+// custom: eq_morph (Text Blur-Bridge & Slide)
+fn draw_eq_morph_text(ui: &mut Ui, r: Rect, title: &str, artist: &str, tf: crate::eq_morph::EqTextFrame, c: Palette) {
+    let (title_r, artist_r) = if artist.is_empty() {
+        (r, None)
+    } else {
+        (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0)))
+    };
+    if tf.title_vis > 0.01 && !title.is_empty() {
+        let tr = rect(title_r.x + tf.title_dx, title_r.y, title_r.w, title_r.h);
+        ui.p.with_blur(tr, tf.title_blur, tf.title_vis, 1.0, |bp| {
+            let col = if tf.title_blur < 0.15 { c.text.alpha(c.text.a * tf.title_vis) } else { c.text };
+            bp.text(title, tr, Ui::style(13.0, 600, col, Align::Left));
+        });
+    }
+    if let Some(ar) = artist_r {
+        if tf.artist_vis > 0.01 && !artist.is_empty() {
+            let ar = rect(ar.x + tf.artist_dx, ar.y, ar.w, ar.h);
+            ui.p.with_blur(ar, tf.artist_blur, tf.artist_vis, 1.0, |bp| {
+                let col = if tf.artist_blur < 0.15 { c.dim.alpha(c.dim.a * tf.artist_vis) } else { c.dim };
+                bp.text(artist, ar, Ui::style(11.5, 400, col, Align::Left));
+            });
+        }
+    }
+}
+
+// custom: track_tx (Text Blur Swap)
+#[allow(clippy::too_many_arguments)]
+fn draw_track_text_swap(ui: &mut Ui, r: Rect, tx: &crate::track_tx::TrackTx, new_title: &str, new_artist: &str, c: Palette, title_vis: f32, artist_vis: f32) {
+    let tf = tx.text_frame();
+    let draw_slot = |p: &mut smooth_compose::Painter, slot_r: Rect, old_s: &str, new_s: &str, size: f32, weight: u16, base_col: Color, sf: crate::track_tx::TextSlotFrame, vis: f32| {
+        let old_a = sf.old_alpha * vis;
+        if old_a > 0.01 && !old_s.is_empty() {
+            let or = rect(slot_r.x, slot_r.y + sf.old_dy, slot_r.w, slot_r.h);
+            p.with_blur(or, sf.old_blur, old_a, 1.0, |bp| {
+                let col = if sf.old_blur < 0.15 { base_col.alpha(base_col.a * old_a) } else { base_col };
+                bp.text(old_s, or, Ui::style(size, weight, col, Align::Left));
+            });
+        }
+        let new_a = sf.new_alpha * vis;
+        if new_a > 0.01 && !new_s.is_empty() {
+            let nr = rect(slot_r.x, slot_r.y + sf.new_dy, slot_r.w, slot_r.h);
+            p.with_blur(nr, sf.new_blur, new_a, 1.0, |bp| {
+                let col = if sf.new_blur < 0.15 { base_col.alpha(base_col.a * new_a) } else { base_col };
+                bp.text(new_s, nr, Ui::style(size, weight, col, Align::Left));
+            });
+        }
+    };
+    let has_artist = !new_artist.is_empty() || !tx.old_artist().is_empty();
+    let title_r = if has_artist { rect(r.x, 6.0, r.w, 18.0) } else { r };
+    draw_slot(ui.p, title_r, tx.old_title(), new_title, 13.0, 600, c.text, tf.title, title_vis);
+    if has_artist {
+        let artist_r = rect(r.x, 23.0, r.w, 16.0);
+        draw_slot(ui.p, artist_r, tx.old_artist(), new_artist, 11.5, 400, c.dim, tf.artist, artist_vis);
+    }
+}
+
+// custom: track_tx (Dot-Noise Image Resolve)
+fn draw_cover_resolve(ui: &mut Ui, r: Rect, tx: &crate::track_tx::TrackTx, new_cover: Option<&smooth_compose::Bitmap>, app_id: &str) {
+    let frame = tx.cover_frame();
+    ui.p.with_rounded_clip(r, 9.0, |p| {
+        if frame.old_alpha > 0.01 {
+            if let Some(old) = tx.old_cover() {
+                p.with_blur(r, frame.old_blur, frame.old_alpha, 1.0, |bp| {
+                    let op = if frame.old_blur < 0.15 { frame.old_alpha } else { 1.0 };
+                    bp.image(old, r, 0.0, op);
+                });
+            }
+        }
+        if frame.new_alpha > 0.01 {
+            if let Some(new_bmp) = new_cover {
+                p.with_blur(r, frame.new_blur, frame.new_alpha, frame.new_scale, |bp| {
+                    let op = if frame.new_blur < 0.15 { frame.new_alpha } else { 1.0 };
+                    bp.image(new_bmp, r, 0.0, op);
+                });
+            }
+        }
+        p.dot_matrix(r, crate::track_tx::DOT_PITCH, crate::track_tx::DOT_SIZE, |gx, gy, cols, rows| {
+            tx.dot_color(&frame, gx, gy, cols, rows)
+        });
+    });
+    if new_cover.is_none() && frame.new_alpha > 0.5 {
+        ui.picture(&IconRef::App(app_id.to_string()), r);
+    }
 }
 
 // custom: spotify_lyrics

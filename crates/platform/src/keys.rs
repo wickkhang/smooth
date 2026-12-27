@@ -41,6 +41,8 @@ pub enum Key {
     Language,
     /// Caps Lock, or Num Lock with `true`, was pressed and is on from now, or off.
     Lock(bool, bool),
+    MediaPrev,
+    MediaNext,
     /// A shortcut that belongs to Windows, but Windows did not get to see it. With Shift?
     Native(u16, bool),
 }
@@ -303,6 +305,14 @@ impl Machine {
             };
             if let Some(k) = k {
                 return Verdict { swallow: true, mask: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
+            }
+        }
+        if down && !was && !self.win {
+            if v == VK_MEDIA_PREV_TRACK {
+                return Verdict { swallow: false, mask: false, key: Some(Key::MediaPrev) };
+            }
+            if v == VK_MEDIA_NEXT_TRACK {
+                return Verdict { swallow: false, mask: false, key: Some(Key::MediaNext) };
             }
         }
         if v == VK_TAB && self.alt && !self.win && on.alt_tab {

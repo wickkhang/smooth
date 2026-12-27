@@ -710,7 +710,8 @@ impl Overlay {
                     let is_status_quick_open = quick_anim && *i == Island::Status && matches!(s.what, What::Island(_)) && matches!(what, What::Quick(_));
                     let is_status_quick_close = quick_anim && *i == Island::Status && matches!(s.what, What::Quick(_)) && matches!(what, What::Island(_));
                     // Growing swings a little, going back does not.
-                    let spring = if is_status_quick_open || is_status_quick_close {
+                    let pill_eq_morphing = *i == Island::Pill && matches!(what, What::Island(Island::Pill)) && st.eq_morph.is_active();
+                    let spring = if is_status_quick_open || is_status_quick_close || pill_eq_morphing {
                         None
                     } else {
                         match panel {
@@ -1442,11 +1443,13 @@ impl Overlay {
         let _ = self.lens.follow(self.edge.turn((x - r.x, y - r.y)).0 * self.scale);
     }
 
+    #[allow(dead_code)]
     pub fn levels(&self, v: &[f32; 5], time: Duration) {
         for (_, s) in &self.bar {
             s.page.levels(v, time);
         }
     }
+    #[allow(dead_code)]
     pub fn has_wave(&self) -> bool {
         self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave())
     }

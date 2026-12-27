@@ -51,7 +51,7 @@ pub enum Msg {
     Players(Vec<os::media::Player>),
     /// Recordings of the song with that key; `None` if nobody answered.
     Songs(String, Option<Vec<Song>>),
-    Levels([f32; os::audio::BANDS]),
+    Levels([f32; os::audio::EQ_BINS]),
     Sound(os::audio::Sound),
     /// A key has changed the brightness, or could do no more.
     Brightness(u8),

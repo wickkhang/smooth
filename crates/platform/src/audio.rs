@@ -432,7 +432,17 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     tx
 }
 pub const BANDS: usize = 5;
+pub const EQ_BINS: usize = 40;
 static LISTENING: AtomicU32 = AtomicU32::new(0);
+
+/// True 5-band RMS pooling from the 40 log-spaced equalizer bins (8 bins per band).
+pub fn pool_5(bins: &[f32; EQ_BINS]) -> [f32; BANDS] {
+    const GROUP: usize = EQ_BINS / BANDS;
+    std::array::from_fn(|k| {
+        let sum_sq: f32 = bins[k * GROUP..(k + 1) * GROUP].iter().map(|&v| v * v).sum();
+        (sum_sq / GROUP as f32).sqrt().clamp(0.0, 1.0)
+    })
+}
 // custom: spotify_eq
 static SPOTIFY_ONLY: AtomicBool = AtomicBool::new(true);
 
@@ -522,7 +532,7 @@ fn activate_process_loopback(pid: u32) -> Result<IAudioClient> {
 /// Listen to what `app` plays and report how much each band moves, about 30 times a second. `app` is the name the
 /// player has in the media controls.
 /// Only the levels leave this function; the sound itself is thrown away.
-pub fn listen(app: String, post: Post<[f32; BANDS]>) {
+pub fn listen(app: String, post: Post<[f32; EQ_BINS]>) {
     let me = LISTENING.fetch_add(1, Relaxed) + 1;
     crate::util::thread("levels", move || {
         let mut flat = true;
@@ -536,7 +546,7 @@ pub fn listen(app: String, post: Post<[f32; BANDS]>) {
                     }
                 } else {
                     if !flat {
-                        post([0.0; BANDS]);
+                        post([0.0; EQ_BINS]);
                         flat = true;
                     }
                     std::thread::sleep(Duration::from_millis(800));
@@ -550,7 +560,7 @@ pub fn listen(app: String, post: Post<[f32; BANDS]>) {
                 break;
             }
             if !flat {
-                post([0.0; BANDS]);
+                post([0.0; EQ_BINS]);
                 flat = true;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -562,7 +572,7 @@ pub fn stop_listening() {
 }
 
 // custom: spotify_eq
-fn capture_process(me: u32, pid: u32, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
+fn capture_process(me: u32, pid: u32, post: &Post<[f32; EQ_BINS]>, flat: &mut bool) -> Result<()> {
     unsafe {
         let c = activate_process_loopback(pid)?;
         const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -583,7 +593,7 @@ fn capture_process(me: u32, pid: u32, post: &Post<[f32; BANDS]>, flat: &mut bool
         let mut dance = Dance::default();
         let mut ticks = 0u32;
         while LISTENING.load(Relaxed) == me {
-            std::thread::sleep(Duration::from_millis(33));
+            std::thread::sleep(Duration::from_millis(16));
             if LISTENING.load(Relaxed) != me {
                 break;
             }
@@ -592,7 +602,7 @@ fn capture_process(me: u32, pid: u32, post: &Post<[f32; BANDS]>, flat: &mut bool
                 break;
             }
             // Refresh Spotify PID every ~2.5s in case Spotify restarted or closed.
-            if ticks % 75 == 0 && find_spotify_root_pid() != Some(pid) {
+            if ticks % 150 == 0 && find_spotify_root_pid() != Some(pid) {
                 break;
             }
             let mut any = false;
@@ -608,14 +618,14 @@ fn capture_process(me: u32, pid: u32, post: &Post<[f32; BANDS]>, flat: &mut bool
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
             }
-            if let Some(levels) = dance.step(if any { bands(&ring, at, 48_000.0) } else { [SILENCE; BANDS] }) {
+            if let Some(levels) = dance.step(if any { bands_40(&ring, at, 48_000.0) } else { [SILENCE; EQ_BINS] }) {
                 if LISTENING.load(Relaxed) == me {
-                    *flat = levels == [0.0; BANDS];
+                    *flat = levels == [0.0; EQ_BINS];
                     post(levels);
                 }
             }
         }
-        post([0.0; BANDS]);
+        post([0.0; EQ_BINS]);
         c.Stop()
     }
 }
@@ -660,7 +670,7 @@ fn together(frame: &[f32]) -> f32 {
 }
 
 const N: usize = 1024;
-fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool, fallback: bool) -> Result<()> {
+fn capture(me: u32, app: &str, post: &Post<[f32; EQ_BINS]>, flat: &mut bool, fallback: bool) -> Result<()> {
     unsafe {
         let e = enumerator()?;
         let d = output_of(&e, app)?;
@@ -683,7 +693,7 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool, fallb
         let mut ticks = 0u32;
         let mut no_packets = 0u32;
         while LISTENING.load(Relaxed) == me {
-            std::thread::sleep(Duration::from_millis(33));
+            std::thread::sleep(Duration::from_millis(16));
             if LISTENING.load(Relaxed) != me {
                 break;
             }
@@ -693,7 +703,7 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool, fallb
                 break;
             }
             // Reconnect cleanly if the selected output device changed.
-            if ticks % 30 == 0 && output_of(&e, app).and_then(|ep| ep.GetId()).map(take).ok().as_deref() != Some(here.as_str()) {
+            if ticks % 60 == 0 && output_of(&e, app).and_then(|ep| ep.GetId()).map(take).ok().as_deref() != Some(here.as_str()) {
                 break;
             }
             let mut any = false;
@@ -715,22 +725,22 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool, fallb
                 no_packets = 0;
             } else {
                 no_packets += 1;
-                if no_packets >= 45 {
+                if no_packets >= 90 {
                     break;
                 }
             }
-            if let Some(levels) = dance.step(if any { bands(&ring, at, rate) } else { [SILENCE; BANDS] }) {
+            if let Some(levels) = dance.step(if any { bands_40(&ring, at, rate) } else { [SILENCE; EQ_BINS] }) {
                 if LISTENING.load(Relaxed) == me {
-                    *flat = levels == [0.0; BANDS];
+                    *flat = levels == [0.0; EQ_BINS];
                     post(levels);
                 }
             }
             // Nothing to hear for two seconds: is it playing somewhere else by now?
-            if dance.quiet > 0 && dance.quiet % 60 == 0 && take(output_of(&e, app)?.GetId()?) != here {
+            if dance.quiet > 0 && dance.quiet % 120 == 0 && take(output_of(&e, app)?.GetId()?) != here {
                 break;
             }
         }
-        post([0.0; BANDS]);
+        post([0.0; EQ_BINS]);
         c.Stop()
     }
 }
@@ -745,32 +755,32 @@ const FAINT: f32 = -38.0;
 /// Turns loudness into the height of the bars.
 struct Dance {
     /// The loudest each band has been lately.
-    top: [f32; BANDS],
-    out: [f32; BANDS],
+    top: [f32; EQ_BINS],
+    out: [f32; EQ_BINS],
     quiet: u32,
 }
 impl Default for Dance {
     fn default() -> Dance {
-        Dance { top: [FAINT; BANDS], out: [0.0; BANDS], quiet: 0 }
+        Dance { top: [FAINT; EQ_BINS], out: [0.0; EQ_BINS], quiet: 0 }
     }
 }
 impl Dance {
-    /// Called about 30 times a second. `None`: still flat, nothing new to show.
-    fn step(&mut self, db: [f32; BANDS]) -> Option<[f32; BANDS]> {
+    /// Called about 60 times a second. `None`: still flat, nothing new to show.
+    fn step(&mut self, db: [f32; EQ_BINS]) -> Option<[f32; EQ_BINS]> {
         for (t, db) in self.top.iter_mut().zip(db) {
             // It takes some ten seconds to get used to a quieter song.
-            *t = (*t - 0.1).max(db).max(FAINT);
+            *t = (*t - 0.05).max(db).max(FAINT);
         }
         let loudest = self.top.iter().copied().fold(FAINT, f32::max);
         for ((o, db), t) in self.out.iter_mut().zip(db).zip(self.top) {
             // Mostly against its own peaks, and a little against the loudest band, so that a deep voice still looks deep.
             let top = t * 0.8 + loudest * 0.2;
             let now = ((db - top) / SPAN + 1.0).clamp(0.0, 1.0);
-            // Up at once, down gently.
-            *o = if now > *o { *o + (now - *o) * 0.65 } else { *o * 0.7 + now * 0.3 };
+            // Up at once, down gently (time-constant matched for 60 Hz).
+            *o = if now > *o { *o + (now - *o) * 0.50 } else { *o * 0.82 + now * 0.18 };
         }
         if self.out.iter().all(|v| *v < 0.01) {
-            self.out = [0.0; BANDS];
+            self.out = [0.0; EQ_BINS];
             self.quiet = self.quiet.saturating_add(1);
         } else {
             self.quiet = 0;
@@ -779,18 +789,32 @@ impl Dance {
     }
 }
 
-/// Loudness of five bands in dB, from the last `N` samples.
-fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
+/// Loudness of 40 log-spaced bands (50 Hz – 12 kHz) in dB, from the last `N` samples.
+/// Uses linear interpolation across adjacent FFT bins in the bass region so all 40 bars stay alive.
+fn bands_40(ring: &[f32], at: usize, rate: f32) -> [f32; EQ_BINS] {
     let mut re: Vec<f32> = (0..N).map(|i| ring[(at + i) % N] * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())).collect();
     let mut im = vec![0f32; N];
     fft(&mut re, &mut im);
-    const EDGES: [f32; BANDS + 1] = [50.0, 160.0, 400.0, 1000.0, 3000.0, 10000.0];
+    let max_k = N / 2 - 1;
+    let mag = |k: usize| re[k].hypot(im[k]);
+    let edge = |b: usize| 50.0f32 * (12_000.0f32 / 50.0f32).powf(b as f32 / EQ_BINS as f32);
+    let norm = N as f32 / 4.0;
     std::array::from_fn(|b| {
-        let i = |hz: f32| ((hz * N as f32 / rate) as usize).clamp(1, N / 2 - 1);
-        let (lo, hi) = (i(EDGES[b]), i(EDGES[b + 1]).max(i(EDGES[b]) + 1));
-        let peak = (lo..hi).map(|k| re[k].hypot(im[k])).fold(0.0, f32::max) / (N as f32 / 4.0);
-        // Music gets quieter towards the treble; lift it so that all bars dance.
-        20.0 * (peak * (1.0 + b as f32 * 0.9)).max(1e-6).log10()
+        let f_lo = (edge(b) * N as f32 / rate).clamp(1.0, max_k as f32);
+        let f_hi = (edge(b + 1) * N as f32 / rate).clamp(f_lo, max_k as f32);
+        let lo = f_lo.floor() as usize;
+        let hi = f_hi.ceil() as usize;
+        let peak = if hi > lo + 1 {
+            (lo..=hi.min(max_k)).map(&mag).fold(0.0f32, f32::max) / norm
+        } else {
+            let mid = (0.5 * (f_lo + f_hi)).clamp(1.0, max_k as f32);
+            let k0 = mid.floor() as usize;
+            let k1 = (k0 + 1).min(max_k);
+            let frac = mid - k0 as f32;
+            (mag(k0) * (1.0 - frac) + mag(k1) * frac) / norm
+        };
+        let tilt = 1.0 + (b as f32 / (EQ_BINS - 1) as f32) * 3.6;
+        20.0 * (peak * tilt).max(1e-6).log10()
     })
 }
 fn fft(re: &mut [f32], im: &mut [f32]) {
@@ -831,13 +855,27 @@ mod tests {
     use super::*;
     #[test]
     fn a_tone_lights_up_its_band() {
-        for (hz, band) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {
+        for (hz, expected_group) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {
             let ring: Vec<f32> = (0..N).map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin() * 0.5).collect();
-            let b = bands(&ring, 0, 48000.0);
-            let top = (0..BANDS).max_by(|x, y| b[*x].total_cmp(&b[*y])).unwrap();
-            assert_eq!(top, band, "{hz} Hz: {b:?}");
+            let b = bands_40(&ring, 0, 48000.0);
+            let top = (0..EQ_BINS).max_by(|x, y| b[*x].total_cmp(&b[*y])).unwrap();
+            assert_eq!(top / (EQ_BINS / BANDS), expected_group, "{hz} Hz: top bin {top}");
         }
-        assert!(bands(&vec![0.0; N], 0, 48000.0).iter().all(|db| *db < SILENCE + 1.0));
+        assert!(bands_40(&vec![0.0; N], 0, 48000.0).iter().all(|db| *db < SILENCE + 1.0));
+    }
+    #[test]
+    fn pool_5_computes_rms_per_group() {
+        let mut bins = [0.0f32; EQ_BINS];
+        for i in 0..8 {
+            bins[i] = 0.5;
+        }
+        bins[8] = 1.0; // group 1: sqrt(1/8) ~= 0.35355
+        let p = pool_5(&bins);
+        assert!((p[0] - 0.5).abs() < 1e-4);
+        assert!((p[1] - (1.0f32 / 8.0).sqrt()).abs() < 1e-4);
+        assert_eq!(p[2], 0.0);
+        assert_eq!(p[3], 0.0);
+        assert_eq!(p[4], 0.0);
     }
     #[test]
     fn music_is_as_loud_on_eight_channels_as_on_two() {
@@ -848,24 +886,24 @@ mod tests {
     }
     #[test]
     fn silence_settles_to_exact_zero_and_goes_idle() {
-        let mut d = Dance { out: [0.8, 0.6, 0.9, 0.4, 0.5], ..Default::default() };
-        let sent: Vec<_> = (0..40).filter_map(|_| d.step([SILENCE; BANDS])).collect();
-        assert_eq!(sent.last().copied(), Some([0.0; BANDS]));
-        assert_eq!(d.step([SILENCE; BANDS]), None);
+        let mut d = Dance { out: [0.8; EQ_BINS], ..Default::default() };
+        let sent: Vec<_> = (0..40).filter_map(|_| d.step([SILENCE; EQ_BINS])).collect();
+        assert_eq!(sent.last().copied(), Some([0.0; EQ_BINS]));
+        assert_eq!(d.step([SILENCE; EQ_BINS]), None);
     }
     #[test]
     fn the_bars_move_as_much_in_a_quiet_song_as_in_a_loud_one() {
-        // A beat twice a second that falls by 12 dB in between, after the bars got used to a loud one.
+        // A beat twice a second (30 ticks @ 60 Hz) that falls by 12 dB in between, after the bars got used to a loud one.
         let swing = |level: f32| {
-            let mut d = Dance { top: [0.0; BANDS], ..Default::default() };
-            let heights: Vec<f32> = (0..900).filter_map(|i| d.step([level - (i % 15) as f32 * 0.8; BANDS])).skip(600).map(|v| v[0]).collect();
+            let mut d = Dance { top: [0.0; EQ_BINS], ..Default::default() };
+            let heights: Vec<f32> = (0..1800).filter_map(|i| d.step([level - (i % 30) as f32 * 0.4; EQ_BINS])).skip(1200).map(|v| v[0]).collect();
             heights.iter().copied().fold(0.0, f32::max) - heights.iter().copied().fold(1.0, f32::min)
         };
         let (loud, quiet) = (swing(-6.0), swing(-26.0));
         assert!(loud > 0.25 && (loud - quiet).abs() < 0.05, "{loud} {quiet}");
         // But a whisper stays a whisper.
         let mut d = Dance::default();
-        let v = (0..90).filter_map(|_| d.step([-55.0; BANDS])).last().unwrap();
+        let v = (0..180).filter_map(|_| d.step([-55.0; EQ_BINS])).last().unwrap();
         assert!(v[0] < 0.3, "{v:?}");
     }
     #[test]

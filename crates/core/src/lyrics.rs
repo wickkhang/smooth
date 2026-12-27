@@ -185,6 +185,23 @@ pub fn normalize_key(artist: &str, title: &str) -> (String, String) {
     (norm(artist), norm(title))
 }
 
+/// Seconds at the start of a track to show song info (title, artist, cover) before intro equalizer.
+pub const INTRO_INFO_SECS: f64 = 3.0;
+/// Seconds at the end of a track to switch back to song info before transitioning to the next track.
+pub const OUTRO_INFO_SECS: f64 = 3.0;
+/// Minimum intro instrumental duration after the 3s info window to show the intro equalizer.
+const MIN_INTRO_EQ_MS: i64 = 1_500;
+/// Minimum mid-song instrumental duration to show the expanded equalizer.
+const MIN_INTERLUDE_MS: i64 = 3_000;
+/// Minimum outro instrumental duration before the 3s outro info window to show the outro equalizer.
+const MIN_OUTRO_EQ_MS: i64 = 2_000;
+/// Extra settle delay after an empty lyric marker before expanding the equalizer.
+const INTERLUDE_DELAY_MS: i64 = 0;
+/// How long after a line's `end` timestamp (TTML / LyricsPlus) to keep the lyric before clearing for a break.
+const LINE_END_HOLD_MS: i64 = 1_500;
+/// Minimum gap after a line's `end` before inserting an instrumental-break marker.
+const MIN_BREAK_GAP_MS: i64 = 3_500;
+
 impl SyncedLyrics {
     /// True if at least one non-empty line has word-by-word timestamps.
     pub fn is_word_synced(&self) -> bool {
@@ -232,17 +249,24 @@ impl SyncedLyrics {
         }
     }
 
+    /// Timestamp (ms) of the first non-empty lyric line, if any.
+    pub fn first_lyric_ms(&self) -> Option<i64> {
+        self.lines.iter().find(|l| !l.text.is_empty()).map(|l| l.time_ms)
+    }
+
     /// True after at least one lyric line has already been sung (i.e. past the song intro).
     pub fn past_intro(&self, pos_secs: f64) -> bool {
         let pos_ms = (pos_secs * 1000.0).round() as i64;
         self.lines.iter().any(|l| !l.text.is_empty() && l.time_ms <= pos_ms)
     }
 
-    /// True when `pos_secs` is inside a real mid-song instrumental break or long outro
-    /// (never during the intro and never during brief breathing pauses between lines).
-    pub fn is_interlude_at(&self, pos_secs: f64, track_duration_secs: f64) -> bool {
-        const MIN_INTERLUDE_MS: i64 = 2_800;
-        const MIN_OUTRO_MS: i64 = 4_500;
+    /// True when the pill should switch back to song info (title, artist, cover) during the outro:
+    /// in the last `OUTRO_INFO_SECS` (3s) when no lyric is actively being sung, or immediately after
+    /// the final lyric finishes if the remaining outro before the 3s window is too short for the equalizer.
+    pub fn is_outro_info_at(&self, raw_pos_secs: f64, pos_secs: f64, track_duration_secs: f64) -> bool {
+        if track_duration_secs <= 1.0 {
+            return false;
+        }
         let pos_ms = (pos_secs * 1000.0).round() as i64;
         let idx = self.lines.partition_point(|l| l.time_ms <= pos_ms);
         if idx == 0 {
@@ -255,14 +279,99 @@ impl SyncedLyrics {
         let Some(prev) = self.lines[..idx - 1].iter().rev().find(|l| !l.text.is_empty()) else {
             return false;
         };
+        if self.lines[idx..].iter().any(|l| !l.text.is_empty()) {
+            return false;
+        }
+        let remaining_secs = (track_duration_secs - raw_pos_secs).max(0.0);
+        if remaining_secs <= OUTRO_INFO_SECS {
+            return true;
+        }
         let gap_start = cur.time_ms.max(prev.time_ms);
+        let outro_eq_end_ms = ((track_duration_secs - OUTRO_INFO_SECS).max(0.0) * 1000.0).round() as i64;
+        outro_eq_end_ms - gap_start < MIN_OUTRO_EQ_MS
+    }
+
+    /// True when `pos_secs` should show the expanded equalizer:
+    /// - Intro instrumental: after the first `INTRO_INFO_SECS` (3s) up until Verse 1 (when at least 1.5s remains).
+    /// - Mid-song instrumental break: after lyrics stop + settle delay (when gap >= 3s).
+    /// - Outro instrumental: after the final lyric + settle delay until `OUTRO_INFO_SECS` (3s) remain
+    ///   (when at least 2s of outro equalizer is available).
+    pub fn is_interlude_at(&self, raw_pos_secs: f64, pos_secs: f64, track_duration_secs: f64) -> bool {
+        if raw_pos_secs < INTRO_INFO_SECS {
+            return false;
+        }
+        if track_duration_secs > 1.0 && track_duration_secs - raw_pos_secs <= OUTRO_INFO_SECS {
+            return false;
+        }
+        let pos_ms = (pos_secs * 1000.0).round() as i64;
+        let idx = self.lines.partition_point(|l| l.time_ms <= pos_ms);
+
+        // Intro instrumental: before the first non-empty lyric line.
+        let prev = if idx > 0 { self.lines[..idx].iter().rev().find(|l| !l.text.is_empty()) } else { None };
+        if prev.is_none() {
+            let Some(first_ms) = self.first_lyric_ms() else {
+                return false;
+            };
+            let intro_eq_start_ms = ((INTRO_INFO_SECS + (pos_secs - raw_pos_secs)).max(0.0) * 1000.0).round() as i64;
+            return first_ms - intro_eq_start_ms >= MIN_INTRO_EQ_MS;
+        }
+
+        let cur = &self.lines[idx - 1];
+        if !cur.text.is_empty() {
+            return false;
+        }
+        let prev = prev.unwrap();
+        let gap_start = cur.time_ms.max(prev.time_ms);
+        if pos_ms - gap_start < INTERLUDE_DELAY_MS {
+            return false;
+        }
         if let Some(next) = self.lines[idx..].iter().find(|l| !l.text.is_empty()) {
             next.time_ms - gap_start >= MIN_INTERLUDE_MS
         } else if track_duration_secs > 1.0 {
-            (track_duration_secs * 1000.0).round() as i64 - gap_start >= MIN_OUTRO_MS
+            let outro_eq_end_ms = ((track_duration_secs - OUTRO_INFO_SECS).max(0.0) * 1000.0).round() as i64;
+            outro_eq_end_ms - gap_start >= MIN_OUTRO_EQ_MS
         } else {
             false
         }
+    }
+
+    /// Milliseconds until the next state transition (lyric timestamp, interlude settle delay,
+    /// 3s intro boundary, or 3s outro boundary).
+    pub fn next_boundary_ms(&self, raw_pos_secs: f64, pos_secs: f64, track_duration_secs: f64) -> Option<u64> {
+        let mut best = self.next_change_ms(pos_secs);
+        let mut consider = |ms: i64| {
+            if ms > 0 {
+                let u = ms as u64;
+                best = Some(best.map_or(u, |b| b.min(u)));
+            }
+        };
+
+        // Wake up right at the 3s intro -> equalizer boundary.
+        if raw_pos_secs < INTRO_INFO_SECS {
+            consider(((INTRO_INFO_SECS - raw_pos_secs) * 1000.0).ceil() as i64);
+        }
+
+        // Wake up right at the (duration - 3s) equalizer -> outro song info boundary.
+        if track_duration_secs > OUTRO_INFO_SECS && raw_pos_secs < track_duration_secs - OUTRO_INFO_SECS {
+            consider(((track_duration_secs - OUTRO_INFO_SECS - raw_pos_secs) * 1000.0).ceil() as i64);
+        }
+
+        // Wake up right after the post-lyric settle delay when inside an empty-line gap.
+        let pos_ms = (pos_secs * 1000.0).round() as i64;
+        let idx = self.lines.partition_point(|l| l.time_ms <= pos_ms);
+        if idx > 0 {
+            let cur = &self.lines[idx - 1];
+            if cur.text.is_empty() {
+                if let Some(prev) = self.lines[..idx - 1].iter().rev().find(|l| !l.text.is_empty()) {
+                    let settle_at = cur.time_ms.max(prev.time_ms) + INTERLUDE_DELAY_MS;
+                    if settle_at > pos_ms {
+                        consider(settle_at - pos_ms);
+                    }
+                }
+            }
+        }
+
+        best
     }
 }
 
@@ -440,16 +549,16 @@ pub fn parse_ttml(xml: &str) -> SyncedLyrics {
 
     raw_lines.sort_by_key(|(t, _, _)| *t);
 
-    // Insert empty instrumental-break lines when there is a >2.5s gap after a line's `end`.
+    // Insert empty instrumental-break lines when there is a >3.5s gap after a line's `end`.
     let mut lines: Vec<LyricLine> = Vec::with_capacity(raw_lines.len());
     for i in 0..raw_lines.len() {
         let (_, end_ms, line) = raw_lines[i].clone();
         lines.push(line);
         if let Some(end) = end_ms {
             let next_start = raw_lines.get(i + 1).map(|(t, _, _)| *t);
-            if next_start.is_none_or(|ns| ns - end > 2500) {
+            if next_start.is_none_or(|ns| ns - end > MIN_BREAK_GAP_MS) {
                 lines.push(LyricLine {
-                    time_ms: end + 500,
+                    time_ms: end + LINE_END_HOLD_MS,
                     text: String::new(),
                     mode: LyricMode::LineSynced,
                 });
@@ -711,8 +820,8 @@ pub fn parse_lyricsplus_v2(json: &str) -> Option<SyncedLyrics> {
         lines.push(line);
         if let Some(end) = end_ms {
             let next_start = raw_lines.get(i + 1).map(|(t, _, _)| *t);
-            if next_start.is_none_or(|ns| ns - end > 2500) {
-                lines.push(LyricLine { time_ms: end + 500, text: String::new(), mode: LyricMode::LineSynced });
+            if next_start.is_none_or(|ns| ns - end > MIN_BREAK_GAP_MS) {
+                lines.push(LyricLine { time_ms: end + LINE_END_HOLD_MS, text: String::new(), mode: LyricMode::LineSynced });
             }
         }
     }
@@ -926,22 +1035,41 @@ mod tests {
     }
 
     #[test]
-    fn interlude_detection_skips_intro_and_short_pauses() {
+    fn interlude_intro_outro_and_edge_cases() {
         let raw = "[00:10.00]First\n[00:12.00]\n[00:13.80]Second\n[00:20.00]\n[00:32.00]Chorus\n[00:40.00]\n";
         let l = parse_lrc(raw);
-        // Intro before first lyric -> false
+        // First 3s of intro -> Song Info (neither past_intro nor interlude)
+        assert!(!l.past_intro(2.0));
+        assert!(!l.is_interlude_at(2.0, 2.0, 60.0));
+        assert!(!l.is_outro_info_at(2.0, 2.0, 60.0));
+        // After 3s intro until Verse 1 (10s) -> intro equalizer
         assert!(!l.past_intro(5.0));
-        assert!(!l.is_interlude_at(5.0, 60.0));
+        assert!(l.is_interlude_at(5.0, 5.0, 60.0));
         // Short 1.8s pause between First and Second -> past_intro true, interlude false
-        assert!(l.past_intro(12.5));
-        assert!(!l.is_interlude_at(12.5, 60.0));
-        // Mid-song 12s break -> true
-        assert!(l.is_interlude_at(24.0, 60.0));
+        assert!(l.past_intro(12.8));
+        assert!(!l.is_interlude_at(12.8, 12.8, 60.0));
+        // Mid-song 12s break: enters interlude immediately without a 500ms gap
+        assert!(l.is_interlude_at(20.2, 20.2, 60.0));
+        assert!(l.is_interlude_at(20.6, 20.6, 60.0));
+        assert!(l.is_interlude_at(24.0, 24.0, 60.0));
         // Singing again -> false
-        assert!(!l.is_interlude_at(33.0, 60.0));
-        // Long outro (20s remaining) -> true; short outro (2s remaining) -> false
-        assert!(l.is_interlude_at(42.0, 60.0));
-        assert!(!l.is_interlude_at(41.0, 42.0));
+        assert!(!l.is_interlude_at(33.0, 33.0, 60.0));
+        // Long outro (20s remaining): equalizer until last 3s, then Song Info
+        assert!(l.is_interlude_at(42.0, 42.0, 60.0));
+        assert!(!l.is_outro_info_at(42.0, 42.0, 60.0));
+        assert!(!l.is_interlude_at(57.5, 57.5, 60.0));
+        assert!(l.is_outro_info_at(57.5, 57.5, 60.0));
+        // Short outro (4s remaining -> only 1s before 3s window < 2s) -> skip equalizer, straight to Song Info
+        assert!(!l.is_interlude_at(41.0, 41.0, 44.0));
+        assert!(l.is_outro_info_at(41.0, 41.0, 44.0));
+        // Very short intro (Verse 1 at 3.8s -> only 0.8s after 3s) -> stay on Song Info, no flicker
+        let short_intro = parse_lrc("[00:03.80]Quick verse\n[00:10.00]\n");
+        assert!(!short_intro.is_interlude_at(3.2, 3.2, 30.0));
+        // Very short track (< 6s) -> never show expanded equalizer
+        assert!(!l.is_interlude_at(3.5, 3.5, 5.5));
+        // Unknown duration (0s) -> intro equalizer still works, outro info stays false
+        assert!(l.is_interlude_at(5.0, 5.0, 0.0));
+        assert!(!l.is_outro_info_at(42.0, 42.0, 0.0));
     }
 
     #[test]

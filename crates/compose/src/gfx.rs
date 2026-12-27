@@ -27,6 +27,15 @@ pub struct Gfx {
     generation: Cell<u64>,
     pub(crate) lyric_cache: RefCell<LyricCache>, // custom: spotify_lyrics
     pub(crate) blur_scratch: RefCell<BlurScratch>,
+    pub(crate) shimmer_cache: RefCell<ShimmerCache>,
+}
+
+#[derive(Default)]
+pub(crate) struct ShimmerCache {
+    pub gen: u64,
+    pub size: (u32, u32),
+    pub bmp: Option<ID2D1Bitmap1>,
+    pub buf: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -75,7 +84,7 @@ impl Gfx {
             let d3d = d3d_device()?;
             let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1), lyric_cache: RefCell::new(LyricCache::default()), blur_scratch: RefCell::new(BlurScratch::default()) }))
+            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1), lyric_cache: RefCell::new(LyricCache::default()), blur_scratch: RefCell::new(BlurScratch::default()), shimmer_cache: RefCell::new(ShimmerCache::default()) }))
         }
     }
     /// Only what is needed to measure text.
@@ -109,6 +118,7 @@ impl Gfx {
     pub fn trim(&self) {
         *self.lyric_cache.borrow_mut() = LyricCache::default(); // custom: spotify_lyrics
         *self.blur_scratch.borrow_mut() = BlurScratch::default();
+        *self.shimmer_cache.borrow_mut() = ShimmerCache::default();
         unsafe {
             self.device.borrow().ClearResources(0);
             if let Ok(d) = self.d3d.borrow().cast::<IDXGIDevice3>() {

@@ -657,48 +657,12 @@ impl Page {
                         }
                     }
                     _ => {
-                        let prev = self.wave.take();
+                        if let Some((_, _, old_w)) = self.wave.take() {
+                            self.drop_part(&old_w.visual);
+                        }
                         let w = Wave::new(cx.gfx, r, c)?;
-                        // Start immediately at live loudness so the morphing equalizer is alive on frame 0.
-                        let _ = w.set(&cx.st.levels, Duration::from_millis(1));
-                        if soft {
-                            fade(&w.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                        }
+                        let _ = w.set(&smooth_platform::audio::pool_5(&cx.st.levels), Duration::from_millis(1));
                         kids.InsertAtTop(&w.visual)?;
-                        // custom: spotify_lyrics — morph smoothly from the small wave to the wide equalizer and back.
-                        if let Some((old_r, _, old_w)) = prev {
-                            let morphing = (old_r.w > 80.0 * k) != (r.w > 80.0 * k);
-                            if morphing && !cx.motion.reduced {
-                                let expanding = r.w > old_r.w;
-                                let spring = if expanding { cx.motion.panel() } else { cx.motion.retreat() };
-                                let fade_in = if expanding { cx.motion.content_in() } else { cx.motion.popover() };
-                                let fade_out = if expanding { cx.motion.content_out() } else { cx.motion.popover() };
-                                // Anchor both visuals at their right-middle edge so expansion grows left from the mini wave
-                                // and contraction collapses neatly back right into the mini wave.
-                                let _ = old_w.visual.SetCenterPoint(Vector3 { X: old_r.w, Y: old_r.h / 2.0, Z: 0.0 });
-                                let _ = w.visual.SetCenterPoint(Vector3 { X: r.w, Y: r.h / 2.0, Z: 0.0 });
-                                let dx = old_r.right() - r.right();
-                                let from_sx = if expanding { 0.18 } else { 2.6 };
-                                let from_sy = (old_r.h / r.h.max(1.0)).clamp(0.6, 1.4);
-                                let _ = go(&w.visual, h!("Offset.X"), Some(r.x + dx), r.x, spring, Duration::ZERO);
-                                let _ = go(&w.visual, h!("Scale.X"), Some(from_sx), 1.0, spring, Duration::ZERO);
-                                let _ = go(&w.visual, h!("Scale.Y"), Some(from_sy), 1.0, spring, Duration::ZERO);
-                                let _ = fade(&w.visual, Some(0.0), 1.0, fade_in, Duration::ZERO);
-
-                                let to_sx = if expanding { 1.35 } else { 0.25 };
-                                let to_sy = (r.h / old_r.h.max(1.0)).clamp(0.6, 1.4);
-                                let _ = go(&old_w.visual, h!("Offset.X"), None, old_r.x - dx, spring, Duration::ZERO);
-                                let _ = go(&old_w.visual, h!("Scale.X"), None, to_sx, spring, Duration::ZERO);
-                                let _ = go(&old_w.visual, h!("Scale.Y"), None, to_sy, spring, Duration::ZERO);
-                                let _ = fade(&old_w.visual, None, 0.0, fade_out, Duration::ZERO);
-                                let keep = fade_out.max(Duration::from_millis(280));
-                                if let Ok(v) = old_w.visual.cast::<Visual>() {
-                                    self.gone.push((self.root.clone(), v, Instant::now() + keep));
-                                }
-                            } else {
-                                self.drop_part(&old_w.visual);
-                            }
-                        }
                         self.wave = Some((r, c, w));
                     }
                 }
@@ -960,11 +924,13 @@ impl Page {
         Ok(DragIcon { host: self.above.clone(), layer })
     }
 
+    #[allow(dead_code)]
     pub fn levels(&self, v: &[f32; 5], time: Duration) {
         if let Some(w) = &self.wave {
             let _ = w.2.set(v, time);
         }
     }
+    #[allow(dead_code)]
     pub fn has_wave(&self) -> bool {
         self.wave.is_some()
     }
