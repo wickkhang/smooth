@@ -96,6 +96,8 @@ pub enum Ev {
     Drop(isize, crate::drop::Load, (i32, i32), Vec<String>, Vec<Vec<u8>>, Option<String>),
     /// A screen reader or another tool wants something from the place with this number.
     Ask(isize, usize, crate::uia::Ask),
+    /// Native VBlank frame tick from `FramePacer`.
+    Frame,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,11 +154,16 @@ thread_local! {
 pub const WAKE: u32 = WM_APP + 1;
 /// Callback of the reserved strips.
 pub const STRIP: u32 = WM_APP + 2;
+/// Native VBlank frame tick from `FramePacer`.
+pub const FRAME: u32 = WM_APP + 3;
 
 fn queue(q: &mut VecDeque<Ev>, e: Ev) {
     match (&e, q.back_mut()) {
         (Ev::Move(a, ..), Some(Ev::Move(b, ..))) | (Ev::Touch(a, Touch::Move, ..), Some(Ev::Touch(b, Touch::Move, ..))) if a == b => {
             q.pop_back();
+        }
+        (Ev::Frame, Some(Ev::Frame)) => {
+            return;
         }
         // Painted once for all the small steps that have come together, but turning back is a step of its own.
         (Ev::Wheel(a, new, x, y), Some(Ev::Wheel(b, was, u, v))) if (a, x, y) == (b, u, v) && was.delta.signum() == new.delta.signum() => {
@@ -384,6 +391,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             // ABN_FULLSCREENAPP (2) and friends: look at the windows again.
             STRIP if w.0 == 1 => push(Ev::Strip),
             STRIP => push(Ev::Shell(4, 0)),
+            FRAME => push(Ev::Frame),
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),
             _ if m == explorer && explorer != 0 => push(Ev::Explorer),
             _ if m == call && call != 0 => push(Ev::Call(if w.0 == Call::Quit as usize { Call::Quit } else { Call::Show })),

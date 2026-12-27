@@ -765,6 +765,10 @@ impl<'a> Painter<'a> {
                 Some(b)
             };
             let (Some(raw), Some(out)) = (ensure(&mut cache.scratch_a), ensure(&mut cache.scratch_b)) else { return };
+            if cache.gauss_blur.is_none() {
+                cache.gauss_blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok();
+            }
+            let Some(blur) = cache.gauss_blur.clone() else { return };
             drop(cache);
 
             dc.SetTarget(&raw);
@@ -779,7 +783,6 @@ impl<'a> Painter<'a> {
                 return;
             }
 
-            let Ok(blur) = dc.CreateEffect(&CLSID_D2D1GaussianBlur) else { return };
             let Ok(img) = raw.cast::<ID2D1Image>() else { return };
             blur.SetInput(0, Some(&img), true);
             let _ = blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &(sigma * k).to_ne_bytes());

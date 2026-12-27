@@ -34,6 +34,52 @@ pub const TEXT_ARTIST_DELAY_MS: f32 = 40.0;
 pub const TEXT_BLUR_MAX_PX: f32 = 3.0;
 pub const TEXT_SLIDE_X_PX: f32 = 8.0;
 
+// === NATIVE FPS EQ SMOOTHING TUNING ===
+pub const EQ_ATTACK_TAU_S: f32 = 0.018;
+pub const EQ_DECAY_TAU_S: f32 = 0.075;
+pub const EQ_PAUSE_DECAY_TAU_S: f32 = 0.068; // dt-independent pause decay
+pub const EQ_SLEEP_EPS: f32 = 0.004;
+pub const MAX_FRAME_DT_S: f32 = 0.050;
+
+/// Smoothly interpolate displayed EQ levels toward `target` using `dt`-independent exponential smoothing.
+/// Returns `(changed, still_moving)` so the caller only marks `topic::MEDIA` dirty when visible pixels changed
+/// and disarms `FramePacer` once settled.
+pub fn step_levels_display(cur: &mut [f32; EQ_BINS], target: &[f32; EQ_BINS], dt: f32, playing: bool) -> (bool, bool) {
+    let dt = dt.clamp(0.0, MAX_FRAME_DT_S);
+    if dt <= 0.0 {
+        let moving = cur.iter().zip(target).any(|(&c, &t)| {
+            let goal = if playing { t } else { 0.0 };
+            (goal - c).abs() > 1e-4
+        });
+        return (false, moving);
+    }
+    let a_up = 1.0 - (-dt / EQ_ATTACK_TAU_S).exp();
+    let tau_down = if playing { EQ_DECAY_TAU_S } else { EQ_PAUSE_DECAY_TAU_S };
+    let a_down = 1.0 - (-dt / tau_down).exp();
+    let mut changed = false;
+    let mut still_moving = false;
+    for (c, &t) in cur.iter_mut().zip(target.iter()) {
+        let goal = if playing { t } else { 0.0 };
+        let diff = goal - *c;
+        if diff.abs() <= 1e-4 {
+            if *c != goal {
+                *c = goal;
+                changed = true;
+            }
+            continue;
+        }
+        let a = if diff > 0.0 { a_up } else { a_down };
+        *c += diff * a;
+        changed = true;
+        if goal == 0.0 && *c < EQ_SLEEP_EPS {
+            *c = 0.0;
+        } else if (goal - *c).abs() > 1e-4 {
+            still_moving = true;
+        }
+    }
+    (changed, still_moving)
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -422,5 +468,27 @@ mod tests {
         assert!((m.content_w(140.0) - cw_before).abs() < 0.5);
         m.set_mode(MediaPillMode::Metadata, false, now);
         assert!((m.content_w(140.0) - cw_before).abs() < 0.5);
+    }
+
+    #[test]
+    fn levels_decay_rate_is_identical_across_60_144_240_hz() {
+        let sim = |hz: f32, secs: f32| {
+            let steps = (hz * secs).round() as usize;
+            let dt = secs / steps as f32;
+            let mut cur = [1.0; EQ_BINS];
+            let target = [0.0; EQ_BINS];
+            for _ in 0..steps {
+                step_levels_display(&mut cur, &target, dt, false);
+            }
+            cur[0]
+        };
+        let v60 = sim(60.0, 0.15);
+        let v144 = sim(144.0, 0.15);
+        let v240 = sim(240.0, 0.15);
+        let expected = (-0.15 / EQ_PAUSE_DECAY_TAU_S).exp();
+        assert!((v60 - expected).abs() < 0.01, "60Hz={v60} expected={expected}");
+        assert!((v144 - expected).abs() < 0.01, "144Hz={v144} expected={expected}");
+        assert!((v240 - expected).abs() < 0.01, "240Hz={v240} expected={expected}");
+        assert!((v60 - v144).abs() < 0.005 && (v144 - v240).abs() < 0.005);
     }
 }

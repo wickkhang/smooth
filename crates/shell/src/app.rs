@@ -144,8 +144,6 @@ pub enum Tick {
     Answer,
     DesktopPeek, // custom: show_desktop
     Lyric, // custom: spotify_lyrics
-    EqMorph,
-    TrackTx,
     DragHover,
     PillHover,
 }
@@ -307,6 +305,9 @@ pub struct App {
     // custom: spotify_lyrics
     lyrics_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     lyrics_key: Option<(String, String)>,
+    lyric_anim_active: bool,
+    pacer: os::pacer::FramePacer,
+    last_frame: Instant,
     pub(crate) last_media_dir: Option<(i8, Instant)>,
     track_history: Vec<(String, String)>,
     // The pointer and the keyboard.
@@ -495,6 +496,7 @@ impl App {
             let link = link.clone();
             store::Writer::new(move |p| link.send(Msg::NotSaved(p.to_path_buf())))
         };
+        let pacer = os::pacer::FramePacer::new(host, win::FRAME, os::pacer::display_hz(None), st.cfg.custom.fps_cap.hz());
         let mut a = App {
             gfx,
             st,
@@ -524,6 +526,9 @@ impl App {
             // custom: spotify_lyrics
             lyrics_gen,
             lyrics_key: None,
+            lyric_anim_active: false,
+            pacer,
+            last_frame: Instant::now(),
             last_media_dir: None,
             track_history: vec![],
             hover: None,
@@ -605,6 +610,7 @@ impl App {
         a.look();
         a.windows();
         a.build()?;
+        a.update_pacer_rate();
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
         a.take_over();
@@ -728,13 +734,81 @@ impl App {
             if let Some(t) = s.tick(now) {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
-            if let Some(t) = s.tick_quick(&self.st, self.motion, now) {
-                next = Some(next.map_or(t, |n| n.min(t)));
-            }
         }
         // Scrolling paints on its own, without a refresh.
         self.fetch();
+        self.sync_pacer(now);
         self.timers.iter().map(|t| t.1).chain(next).min()
+    }
+
+    fn update_pacer_rate(&self) {
+        let bar_hwnd = self.screens.first().map(|s| s.show);
+        let hz = os::pacer::display_hz(bar_hwnd);
+        self.pacer.set_rate(hz, self.st.cfg.custom.fps_cap.hz());
+    }
+
+    fn need_eq_display(&self) -> bool {
+        if !self.screens.iter().any(|s| self.st.pill(s.m.id) == Pill::Media) {
+            return false;
+        }
+        let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
+        if playing {
+            self.st.levels.iter().zip(self.st.levels_target.iter()).any(|(&c, &t)| (c - t).abs() > 1e-4)
+        } else {
+            self.st.levels.iter().any(|&c| c > 0.0)
+        }
+    }
+
+    fn sync_pacer(&self, now: Instant) {
+        let active = self.visible
+            && !self.game
+            && !self.motion.reduced
+            && (self.need_eq_display()
+                || self.st.eq_morph.is_active()
+                || self.st.track_tx.is_some()
+                || self.lyric_anim_active
+                || self.screens.iter().any(|s| s.has_quick_tx() || s.has_active_thumbs(now)));
+        self.pacer.set_armed(active);
+    }
+
+    fn on_frame(&mut self, now: Instant) {
+        self.pacer.ack();
+        let _dt = now.saturating_duration_since(self.last_frame).as_secs_f32().clamp(0.0, crate::eq_morph::MAX_FRAME_DT_S);
+        self.last_frame = now;
+
+        if self.st.eq_morph.is_active() {
+            self.st.eq_morph.advance(now);
+            self.dirty |= topic::MEDIA;
+        }
+        let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
+        let eq_dt = now.saturating_duration_since(self.st.levels_at).as_secs_f32().clamp(0.0, crate::eq_morph::MAX_FRAME_DT_S);
+        self.st.levels_at = now;
+        if !self.screens.iter().any(|s| self.st.pill(s.m.id) == Pill::Media) || (self.motion.reduced && !playing) {
+            if self.st.levels != [0.0; os::audio::EQ_BINS] {
+                self.st.levels = [0.0; os::audio::EQ_BINS];
+                self.dirty |= topic::MEDIA;
+            }
+        } else {
+            let (changed, _) = crate::eq_morph::step_levels_display(&mut self.st.levels, &self.st.levels_target, eq_dt, playing);
+            if changed {
+                self.dirty |= topic::MEDIA;
+            }
+        }
+        if let Some(tx) = &mut self.st.track_tx {
+            if tx.advance(now) {
+                self.st.track_tx = None;
+            }
+            self.dirty |= topic::MEDIA;
+        }
+        if self.lyric_anim_active {
+            self.sync_lyric();
+        }
+        for s in &mut self.screens {
+            s.tick_quick(&self.st, self.motion, now);
+            if s.has_active_thumbs(now) {
+                s.tick(now);
+            }
+        }
     }
 
     /// The pill of an upright bar says in full what has just begun, before it goes on in short.
@@ -918,10 +992,9 @@ impl App {
                 audio::listen(app, self.link.post(Msg::Levels));
             } else {
                 audio::stop_listening();
+                self.st.levels_target = [0.0; os::audio::EQ_BINS];
                 if self.motion.reduced || !pill_media {
                     self.st.levels = [0.0; os::audio::EQ_BINS];
-                } else if self.st.levels.iter().any(|&v| v > 0.005) {
-                    self.later(Tick::EqMorph, os::lyrics::frame_ms());
                 }
             }
         }
@@ -1071,42 +1144,6 @@ impl App {
                 }
             }
             Tick::Lyric => self.sync_lyric(), // custom: spotify_lyrics
-            Tick::EqMorph => {
-                let morph_running = self.st.eq_morph.advance(Instant::now());
-                let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
-                let mut decaying = false;
-                if !playing {
-                    if self.motion.reduced || !self.screens.iter().any(|s| self.st.pill(s.m.id) == Pill::Media) {
-                        self.st.levels = [0.0; os::audio::EQ_BINS];
-                    } else {
-                        for v in &mut self.st.levels {
-                            *v *= 0.74;
-                            if *v < 0.008 {
-                                *v = 0.0;
-                            } else {
-                                decaying = true;
-                            }
-                        }
-                    }
-                }
-                self.dirty |= topic::MEDIA;
-                if morph_running || decaying {
-                    self.later(Tick::EqMorph, os::lyrics::frame_ms());
-                }
-            }
-            Tick::TrackTx => {
-                let done = match &mut self.st.track_tx {
-                    Some(tx) => tx.advance(Instant::now()),
-                    None => true,
-                };
-                if done {
-                    self.st.track_tx = None;
-                    self.dirty |= topic::MEDIA;
-                } else {
-                    self.dirty |= topic::MEDIA;
-                    self.later(Tick::TrackTx, os::lyrics::frame_ms());
-                }
-            }
             Tick::PillHover => self.hover_pill(),
             Tick::DragHover => match self.drag_hover.take() {
                 Some(DragHover::App(mon, id, r)) => {
@@ -1421,6 +1458,7 @@ impl App {
             Ev::Drop(h, load, at, files, pictures, text) => self.dropped(h, load, at, files, pictures, text),
             Ev::Drag(h, load, at) => self.dragged(h, load, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
+            Ev::Frame => self.on_frame(Instant::now()),
             e => self.input(e),
         }
     }
@@ -1673,12 +1711,10 @@ impl App {
         st.track = t;
         if !playing {
             st.track_tx = None;
+            st.levels_target = [0.0; os::audio::EQ_BINS];
             if self.motion.reduced {
                 st.levels = [0.0; os::audio::EQ_BINS];
-            } else if st.levels.iter().any(|&v| v > 0.005) {
-                self.later(Tick::EqMorph, os::lyrics::frame_ms());
             }
-            self.cancel(Tick::TrackTx);
         } else if track_changed && !self.motion.reduced {
             let now = Instant::now();
             let explicit_dir = self
@@ -1709,7 +1745,6 @@ impl App {
             } else {
                 st.track_tx = Some(crate::track_tx::TrackTx::start(prev_title, prev_artist, prev_cover_bmp, new_cov, fallback, dir, now));
             }
-            self.later(Tick::TrackTx, os::lyrics::frame_ms());
         } else if cover_changed {
             let fallback = st.pal.accent;
             let album_col = st.cfg.look.album_colour;
@@ -1767,8 +1802,14 @@ impl App {
             Msg::Levels(v) => {
                 let playing = st.track.as_ref().is_some_and(|t| t.playing && (!st.cfg.custom.music_apps_only || smooth_core::lyrics::is_music_app(&t.app)));
                 let Some(v) = active_levels(self.listening.is_some(), playing, v) else { return };
-                st.levels = v;
-                self.dirty |= topic::MEDIA;
+                if v == st.levels_target && v == st.levels {
+                    return;
+                }
+                st.levels_target = v;
+                if self.motion.reduced {
+                    st.levels = v;
+                    self.dirty |= topic::MEDIA;
+                }
             }
             Msg::Sound(mut s) => {
                 let louder = s.stepped.take().and_then(|(exe, v)| Some((st.owner.get(&st.wins.iter().find(|w| w.exe == exe)?.hwnd)?.clone(), v)));
@@ -2274,11 +2315,13 @@ impl App {
                 s.check_strip(&self.st);
                 s.settle();
             }
+            self.update_pacer_rate();
             return;
         }
         self.start_over();
         // The screens may still be waking up.
         self.after(Tick::Display, 2000);
+        self.update_pacer_rate();
     }
     pub fn start_over(&mut self) {
         self.end_peek();
@@ -3756,6 +3799,9 @@ impl App {
         if was.custom.eq_spotify_only != now.custom.eq_spotify_only {
             os::audio::set_spotify_only(now.custom.eq_spotify_only);
         }
+        if was.custom.fps_cap != now.custom.fps_cap {
+            self.update_pacer_rate();
+        }
         if was.custom.liquid_glass_sheen != now.custom.liquid_glass_sheen && !now.custom.liquid_glass_sheen {
             for s in &self.screens {
                 if let Some(pill) = s.surface(Slot::Bar(Island::Pill)) {
@@ -4037,10 +4083,10 @@ impl App {
                     self.dirty |= topic::MEDIA;
                 }
 
-                let frame = os::lyrics::frame_ms();
                 if transitioning || any_spring || (track.playing && (glow_active || line_active)) {
-                    self.later(Tick::Lyric, frame);
+                    self.lyric_anim_active = true;
                 } else if track.playing {
+                    self.lyric_anim_active = false;
                     let next_word = self.st.lyric.words.iter().find(|w| w.start_ms > next_now).map(|w| w.start_ms - next_now);
                     let next_evt = lyrics.next_boundary_ms(raw_pos, pos, track.duration);
                     let delay = match (next_word, next_evt) {
@@ -4050,11 +4096,14 @@ impl App {
                     }
                     .clamp(20, 2000);
                     self.later(Tick::Lyric, delay);
+                } else {
+                    self.lyric_anim_active = false;
                 }
                 self.sync_eq_morph();
                 return;
             }
         }
+        self.lyric_anim_active = false;
         if self.st.lyric.is_active() {
             self.st.lyric = LyricView::default();
             self.dirty |= topic::MEDIA;
@@ -4072,9 +4121,6 @@ impl App {
         }
         if self.st.eq_morph.set_mode(mode, self.motion.reduced, Instant::now()) {
             self.dirty |= topic::MEDIA;
-            if self.st.eq_morph.is_active() {
-                self.later(Tick::EqMorph, os::lyrics::frame_ms());
-            }
         }
     }
 
@@ -4082,6 +4128,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.pacer.stop();
         self.end_peek();
         wins::let_banner();
         // From now on nobody is told that this copy is running, so another one can take its place.

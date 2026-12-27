@@ -498,6 +498,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "custom.eq_delay_ms",
             "custom.liquid_glass",
             "custom.liquid_glass_sheen",
+            "custom.fps_cap",
             "custom.quick_container_anim",
             "custom.quick_motion_blur",
         ],
@@ -1546,6 +1547,11 @@ fn custom(l: &mut List) {
     }
 
     l.section("Motion & Animations");
+    l.pick(
+        "Animation FPS",
+        "Sync animations to the display's native refresh rate or cap for battery savings",
+        picks!(cfg.custom.fps_cap, custom.fps_cap; "Native" => FpsCap::Native, "60" => FpsCap::Hz60, "120" => FpsCap::Hz120),
+    );
     l.toggle(
         "Control Panel choreography",
         "Origin-aware morph from the status button with staggered tile motion",

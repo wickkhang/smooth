@@ -1757,12 +1757,9 @@ impl Overlay {
             self.thumbs_for.clear();
             let list = self.wanted_pictures_at(now);
             self.thumbs.show(&list, 9.0 * self.scale);
-        } else if self.thumbs_at.is_none()
-            && [&self.sheet, &self.pop, &self.cargo].into_iter().flatten().any(|s| !s.page.out.thumbs.is_empty() && !s.glass.settled(now))
-        {
+        } else if self.has_active_thumbs(now) {
             let list = self.wanted_pictures_at(now);
             self.thumbs.show(&list, 9.0 * self.scale);
-            soon(Some(now + Duration::from_millis(8)));
         }
         soon(self.thumbs_at);
         let panels = &self.panels;
@@ -1783,9 +1780,21 @@ impl Overlay {
         next
     }
 
+    pub fn has_quick_tx(&self) -> bool {
+        self.quick_tx.is_some()
+    }
+
+    pub fn has_active_thumbs(&self, now: Instant) -> bool {
+        self.thumbs_at.is_none()
+            && [&self.sheet, &self.pop, &self.cargo]
+                .into_iter()
+                .flatten()
+                .any(|s| !s.page.out.thumbs.is_empty() && !s.glass.settled(now))
+    }
+
     /// Advance the interruptible Control Panel container transform, choreography & motion blur.
-    pub fn tick_quick(&mut self, st: &State, motion: Motion, now: Instant) -> Option<Instant> {
-        let tx = self.quick_tx.as_mut()?;
+    pub fn tick_quick(&mut self, st: &State, motion: Motion, now: Instant) -> bool {
+        let Some(tx) = self.quick_tx.as_mut() else { return false };
         let settled = tx.settled(now);
         let sample = tx.sample(now, self.scale);
         let floating = tx.floating;
@@ -1816,9 +1825,9 @@ impl Overlay {
                 }
                 self.mask(st);
             }
-            None
+            false
         } else {
-            Some(now + Duration::from_millis(16))
+            true
         }
     }
     pub fn raise(&self) {

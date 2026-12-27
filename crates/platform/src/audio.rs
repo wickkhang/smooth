@@ -433,6 +433,10 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
 }
 pub const BANDS: usize = 5;
 pub const EQ_BINS: usize = 40;
+pub const AUDIO_CAPTURE_MS: u64 = 30; // WASAPI + FFT ~33Hz; UI interpolates smoothly to native Hz
+pub const DANCE_PEAK_DECAY_DB_S: f32 = 3.0; // ~10s adaptation to quieter songs (dt-independent)
+pub const DANCE_ATTACK_TAU_S: f32 = 0.008; // light attack so UI display smoothing stays snappy
+pub const DANCE_DECAY_TAU_S: f32 = 0.035; // light decay to avoid double-smoothing lag
 static LISTENING: AtomicU32 = AtomicU32::new(0);
 
 /// True 5-band RMS pooling from the 40 log-spaced equalizer bins (8 bins per band).
@@ -592,17 +596,21 @@ fn capture_process(me: u32, pid: u32, post: &Post<[f32; EQ_BINS]>, flat: &mut bo
         let mut at = 0;
         let mut dance = Dance::default();
         let mut ticks = 0u32;
+        let mut last = std::time::Instant::now();
         while LISTENING.load(Relaxed) == me {
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(AUDIO_CAPTURE_MS));
             if LISTENING.load(Relaxed) != me {
                 break;
             }
+            let now = std::time::Instant::now();
+            let dt_s = now.saturating_duration_since(last).as_secs_f32();
+            last = now;
             ticks = ticks.wrapping_add(1);
             if !SPOTIFY_ONLY.load(Relaxed) {
                 break;
             }
             // Refresh Spotify PID every ~2.5s in case Spotify restarted or closed.
-            if ticks % 150 == 0 && find_spotify_root_pid() != Some(pid) {
+            if ticks % 83 == 0 && find_spotify_root_pid() != Some(pid) {
                 break;
             }
             let mut any = false;
@@ -618,7 +626,7 @@ fn capture_process(me: u32, pid: u32, post: &Post<[f32; EQ_BINS]>, flat: &mut bo
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
             }
-            if let Some(levels) = dance.step(if any { bands_40(&ring, at, 48_000.0) } else { [SILENCE; EQ_BINS] }) {
+            if let Some(levels) = dance.step(if any { bands_40(&ring, at, 48_000.0) } else { [SILENCE; EQ_BINS] }, dt_s) {
                 if LISTENING.load(Relaxed) == me {
                     *flat = levels == [0.0; EQ_BINS];
                     post(levels);
@@ -692,18 +700,22 @@ fn capture(me: u32, app: &str, post: &Post<[f32; EQ_BINS]>, flat: &mut bool, fal
         let mut dance = Dance::default();
         let mut ticks = 0u32;
         let mut no_packets = 0u32;
+        let mut last = std::time::Instant::now();
         while LISTENING.load(Relaxed) == me {
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(AUDIO_CAPTURE_MS));
             if LISTENING.load(Relaxed) != me {
                 break;
             }
+            let now = std::time::Instant::now();
+            let dt_s = now.saturating_duration_since(last).as_secs_f32();
+            last = now;
             ticks = ticks.wrapping_add(1);
             // custom: spotify_eq — switch immediately if user enables Spotify-only mode
             if !fallback && SPOTIFY_ONLY.load(Relaxed) {
                 break;
             }
             // Reconnect cleanly if the selected output device changed.
-            if ticks % 60 == 0 && output_of(&e, app).and_then(|ep| ep.GetId()).map(take).ok().as_deref() != Some(here.as_str()) {
+            if ticks % 33 == 0 && output_of(&e, app).and_then(|ep| ep.GetId()).map(take).ok().as_deref() != Some(here.as_str()) {
                 break;
             }
             let mut any = false;
@@ -725,18 +737,18 @@ fn capture(me: u32, app: &str, post: &Post<[f32; EQ_BINS]>, flat: &mut bool, fal
                 no_packets = 0;
             } else {
                 no_packets += 1;
-                if no_packets >= 90 {
+                if no_packets >= 50 {
                     break;
                 }
             }
-            if let Some(levels) = dance.step(if any { bands_40(&ring, at, rate) } else { [SILENCE; EQ_BINS] }) {
+            if let Some(levels) = dance.step(if any { bands_40(&ring, at, rate) } else { [SILENCE; EQ_BINS] }, dt_s) {
                 if LISTENING.load(Relaxed) == me {
                     *flat = levels == [0.0; EQ_BINS];
                     post(levels);
                 }
             }
             // Nothing to hear for two seconds: is it playing somewhere else by now?
-            if dance.quiet > 0 && dance.quiet % 120 == 0 && take(output_of(&e, app)?.GetId()?) != here {
+            if dance.quiet > 0 && dance.quiet % 66 == 0 && take(output_of(&e, app)?.GetId()?) != here {
                 break;
             }
         }
@@ -765,19 +777,24 @@ impl Default for Dance {
     }
 }
 impl Dance {
-    /// Called about 60 times a second. `None`: still flat, nothing new to show.
-    fn step(&mut self, db: [f32; EQ_BINS]) -> Option<[f32; EQ_BINS]> {
+    /// Time-stepped (`dt_s`-independent) peak tracking and attack/decay smoothing.
+    /// Returns `None` once flat and idle.
+    fn step(&mut self, db: [f32; EQ_BINS], dt_s: f32) -> Option<[f32; EQ_BINS]> {
+        let dt = dt_s.clamp(0.001, 0.100);
+        let peak_drop = DANCE_PEAK_DECAY_DB_S * dt;
+        let a_up = 1.0 - (-dt / DANCE_ATTACK_TAU_S).exp();
+        let a_down = 1.0 - (-dt / DANCE_DECAY_TAU_S).exp();
         for (t, db) in self.top.iter_mut().zip(db) {
             // It takes some ten seconds to get used to a quieter song.
-            *t = (*t - 0.05).max(db).max(FAINT);
+            *t = (*t - peak_drop).max(db).max(FAINT);
         }
         let loudest = self.top.iter().copied().fold(FAINT, f32::max);
         for ((o, db), t) in self.out.iter_mut().zip(db).zip(self.top) {
             // Mostly against its own peaks, and a little against the loudest band, so that a deep voice still looks deep.
             let top = t * 0.8 + loudest * 0.2;
             let now = ((db - top) / SPAN + 1.0).clamp(0.0, 1.0);
-            // Up at once, down gently (time-constant matched for 60 Hz).
-            *o = if now > *o { *o + (now - *o) * 0.50 } else { *o * 0.82 + now * 0.18 };
+            let a = if now > *o { a_up } else { a_down };
+            *o += (now - *o) * a;
         }
         if self.out.iter().all(|v| *v < 0.01) {
             self.out = [0.0; EQ_BINS];
@@ -887,23 +904,23 @@ mod tests {
     #[test]
     fn silence_settles_to_exact_zero_and_goes_idle() {
         let mut d = Dance { out: [0.8; EQ_BINS], ..Default::default() };
-        let sent: Vec<_> = (0..40).filter_map(|_| d.step([SILENCE; EQ_BINS])).collect();
+        let sent: Vec<_> = (0..40).filter_map(|_| d.step([SILENCE; EQ_BINS], 0.030)).collect();
         assert_eq!(sent.last().copied(), Some([0.0; EQ_BINS]));
-        assert_eq!(d.step([SILENCE; EQ_BINS]), None);
+        assert_eq!(d.step([SILENCE; EQ_BINS], 0.030), None);
     }
     #[test]
     fn the_bars_move_as_much_in_a_quiet_song_as_in_a_loud_one() {
-        // A beat twice a second (30 ticks @ 60 Hz) that falls by 12 dB in between, after the bars got used to a loud one.
+        // A beat twice a second (~17 ticks @ 33 Hz) that falls by 12 dB in between, after the bars got used to a loud one.
         let swing = |level: f32| {
             let mut d = Dance { top: [0.0; EQ_BINS], ..Default::default() };
-            let heights: Vec<f32> = (0..1800).filter_map(|i| d.step([level - (i % 30) as f32 * 0.4; EQ_BINS])).skip(1200).map(|v| v[0]).collect();
+            let heights: Vec<f32> = (0..1000).filter_map(|i| d.step([level - (i % 17) as f32 * 0.7; EQ_BINS], 0.030)).skip(650).map(|v| v[0]).collect();
             heights.iter().copied().fold(0.0, f32::max) - heights.iter().copied().fold(1.0, f32::min)
         };
         let (loud, quiet) = (swing(-6.0), swing(-26.0));
         assert!(loud > 0.25 && (loud - quiet).abs() < 0.05, "{loud} {quiet}");
         // But a whisper stays a whisper.
         let mut d = Dance::default();
-        let v = (0..180).filter_map(|_| d.step([-55.0; EQ_BINS])).last().unwrap();
+        let v = (0..100).filter_map(|_| d.step([-55.0; EQ_BINS], 0.030)).last().unwrap();
         assert!(v[0] < 0.3, "{v:?}");
     }
     #[test]

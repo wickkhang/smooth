@@ -1087,6 +1087,27 @@ impl General {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FpsCap {
+    #[default]
+    Native,
+    #[serde(rename = "60")]
+    Hz60,
+    #[serde(rename = "120")]
+    Hz120,
+}
+
+impl FpsCap {
+    pub fn hz(self) -> Option<u32> {
+        match self {
+            FpsCap::Native => None,
+            FpsCap::Hz60 => Some(60),
+            FpsCap::Hz120 => Some(120),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Custom {
@@ -1110,6 +1131,8 @@ pub struct Custom {
     // 5. Motion & Animations
     pub quick_container_anim: bool,
     pub quick_motion_blur: bool,
+    #[serde(default)]
+    pub fps_cap: FpsCap,
 }
 impl Default for General {
     fn default() -> Self {
@@ -1372,6 +1395,7 @@ impl Default for Custom {
             liquid_glass_sheen: true,
             quick_container_anim: true,
             quick_motion_blur: true,
+            fps_cap: FpsCap::Native,
         }
     }
 }

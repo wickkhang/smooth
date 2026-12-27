@@ -56,6 +56,7 @@ pub(crate) struct LyricCache {
     pub glow: std::collections::HashMap<(String, u32, u16, u32, u32), (ID2D1Bitmap1, f32)>,
     pub scratch_a: Option<(u32, u32, ID2D1Bitmap1)>,
     pub scratch_b: Option<(u32, u32, ID2D1Bitmap1)>,
+    pub gauss_blur: Option<ID2D1Effect>,
 }
 
 /// Painting happens on the processor: a page is a few milliseconds of work, once, and every
