@@ -6,7 +6,7 @@ use smooth_compose::Align;
 use smooth_core::agents::{Maker, Phase};
 use smooth_core::bluetooth::{rings, DeviceKind};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, AtRest, Bar, Count, DateShows, Desks, Detail, DiskShows, Edge, GpuShows, Island, Marks, Meters, Percentage, Several, Showing, StartButton, Status, Symbol};
+use smooth_core::config::{Ai, AtRest, Bar, Border, Count, DateShows, Desks, Detail, DiskShows, Edge, GpuShows, Island, Marks, Meters, Percentage, Several, Showing, StartButton, Status, Symbol};
 use smooth_core::date::{countdown, minutes, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{comma, pair, plural, span, tr};
@@ -1230,9 +1230,9 @@ fn song(ui: &mut Ui, st: &State, t: &smooth_platform::media::Track, r: Rect) {
 
 /// How wide the words of a song may be. One width for all of them, or the neighbours would move with every line.
 const LYRIC: f32 = 300.0;
-/// Whether the pill shows the words of the song.
-pub fn singing(st: &State) -> bool {
-    st.lyrics.as_ref().is_some_and(|l| !l.is_empty()) && st.music().is_some_and(|t| t.playing)
+/// Whether the pill shows the words of the song (upstream LRCLIB disabled; custom `spotify_lyrics` used instead).
+pub fn singing(_st: &State) -> bool {
+    false
 }
 fn sung(ui: &mut Ui, st: &State, t: &smooth_platform::media::Track, r: Rect) {
     let line = st.line().and_then(|i| Some(st.lyrics.as_ref()?.get(i)?.text.as_str())).filter(|l| !l.is_empty());
@@ -1332,11 +1332,12 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             f.gap(8.0);
             f.add(30.0, |ui, r| {
                 let r = r.center(30.0, 30.0);
+                let cr = 9.0 * st.cfg.look.corners / 100.0;
                 if let Some(tx) = &st.track_tx {
-                    draw_cover_resolve(ui, r, tx, st.cover.as_ref().map(|k| k.1.as_ref()), &t.app);
+                    draw_cover_resolve(ui, r, cr, tx, st.cover.as_ref().map(|k| k.1.as_ref()), &t.app);
                 } else {
                     match &st.cover {
-                        Some(k) => ui.p.image(&k.1, r, 9.0, 1.0),
+                        Some(k) => ui.p.image(&k.1, r, cr, 1.0),
                         None => ui.picture(&IconRef::App(t.app.clone()), r),
                     }
                 }
@@ -1510,7 +1511,8 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
         Pill::Clip => {
             let Some(item) = st.clip.and_then(|c| st.stash.get(c.id)) else { return };
             f.gap(8.0);
-            f.add(30.0, |ui, r| super::clips::tile(ui, item, r.center(30.0, 30.0), 8.0));
+            let cr = 8.0 * st.cfg.look.corners / 100.0;
+            f.add(30.0, |ui, r| super::clips::tile(ui, item, r.center(30.0, 30.0), cr));
             f.gap(10.0);
             let title = super::clips::title(item);
             let title = if title.is_empty() { tr("Copied").to_string() } else { title };
@@ -1596,7 +1598,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
         if !ctx.alone || !crate::overlay::pill_passive(st, ctx.monitor) {
             if let (Some(ui), Some(whole)) = (&mut f.ui, whole(st, Island::Pill, ctx.monitor)) {
                 let r = rect(left_start, 0.0, left_w, f.h);
-                let s = ui.spot(r, &whole.0, f.h / 2.0, whole.1);
+                let s = ui.spot(r, &whole.0, super::radius(st, &What::Island(Island::Pill), (r.w, r.h)), whole.1);
                 s.alt = Act::Open(What::Menu(Menu::Bar));
                 s.detail = detail(st, Island::Pill, ctx.monitor);
                 s.take = match st.pill(ctx.monitor) {
@@ -1613,7 +1615,8 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
     if st.pill(ctx.monitor) == Pill::Media {
         if let (Some(ui), Some(tx)) = (&mut f.ui, &st.track_tx) {
             let a = ui.p.area();
-            let rad = (a.h / 2.0).min(24.0);
+            let rad = super::radius(st, &What::Island(Island::Pill), (a.w, a.h));
+            let rim_opacity = if st.cfg.look.border == Border::Off { 0.0 } else { crate::track_tx::SHIMMER_RIM_OPACITY };
             let frame = tx.cover_frame();
             ui.p.with_rounded_clip(a, rad, |p| {
                 p.dot_matrix(
@@ -1634,7 +1637,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 (
                     crate::track_tx::SHIMMER_RIM_WIDTH,
                     crate::track_tx::SHIMMER_RIM_INSET,
-                    crate::track_tx::SHIMMER_RIM_OPACITY,
+                    rim_opacity,
                 ),
             );
         }
@@ -1647,7 +1650,7 @@ fn status_compact(f: &mut Flow, st: &State, monitor: isize, interactive: bool) {
     let from = f.x;
     let mut parts = vec![];
     f.gap(7.0);
-    if let Some(w) = &st.weather {
+    if let Some(w) = st.weather.as_ref().filter(|_| st.cfg.status.shows(Symbol::Weather)) {
         let deg = degrees(st, w.temp);
         parts.push(deg.clone());
         f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
@@ -1655,34 +1658,57 @@ fn status_compact(f: &mut Flow, st: &State, monitor: isize, interactive: bool) {
         f.text(&deg, 13.0, 600, c.text);
         f.gap(14.0);
     }
-    parts.push(format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume)));
-    if !st.in_use.microphone.is_empty() {
-        f.icon(g::MIC, 13.0, c.warn);
-        f.gap(6.0);
+    let shown = symbols(st);
+    parts.extend(status(st));
+    for (n, s) in shown.iter().enumerate() {
+        if n > 0 {
+            f.gap(if matches!(shown[n - 1], Symbol::Microphone | Symbol::Camera) { 6.0 } else { 7.0 });
+        }
+        match (s, &st.battery) {
+            (Symbol::Microphone, _) => f.icon(g::MIC, 13.0, c.warn),
+            (Symbol::Camera, _) => f.icon(g::CAMERA, 13.0, c.good),
+            (Symbol::Network, _) if st.net.flight => f.icon(g::AIRPLANE, 15.0, c.text),
+            (Symbol::Network, _) => f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim }),
+            (Symbol::Sound, _) => f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text }),
+            (Symbol::Battery, Some(b)) => {
+                f.icon(battery_glyph(b), 17.0, battery_color(b, &c, c.text));
+                let low = b.percent <= Status::LOW && !b.plugged;
+                let number = match st.cfg.status.battery_percent {
+                    Percentage::Always => true,
+                    Percentage::Low => low,
+                    Percentage::Never => false,
+                };
+                if number {
+                    f.step(3.0);
+                    f.sized(&smooth_core::i18n::percent(b.percent), &percent(1.0), 12.5, 400, c.dim);
+                }
+            }
+            _ => {}
+        }
     }
-    if !st.in_use.camera.is_empty() {
-        f.icon(g::CAMERA, 13.0, c.good);
-        f.gap(6.0);
+    let date = if st.pill(monitor) == Pill::Idle { st.bar_date(st.cfg.status.date) } else { String::new() };
+    let clock = st.cfg.status.shows(Symbol::Clock);
+    if clock || !date.is_empty() {
+        if !shown.is_empty() {
+            f.gap(14.0);
+        }
+        parts.push(st.long_date(day) + ", " + &st.clock(minutes(st.now)));
+        if !date.is_empty() {
+            f.text(&date, 13.0, 400, c.dim);
+            if clock {
+                f.gap(6.0);
+            }
+        }
+        if clock {
+            let (time, like) = (st.bar_clock(st.now), st.bar_clock(20 * 3600));
+            f.sized(&time, &like, 13.5, 600, c.text);
+        }
     }
-    f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
-    f.gap(7.0);
-    f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
-    if let Some(b) = &st.battery {
-        f.gap(7.0);
-        f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
-    }
-    f.gap(14.0);
-    parts.push(smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now)));
-    if st.pill(monitor) == Pill::Idle {
-        f.text(&format!("{} {}", smooth_core::i18n::weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
-        f.gap(6.0);
-    }
-    f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
     f.gap(7.0);
     if interactive {
         if let Some(ui) = &mut f.ui {
             let r = rect(from, 4.0, f.x - from, f.h - 8.0);
-            let s = ui.spot(r, tr("Quick settings"), 16.0, Act::Toggle(What::Quick(Quick::Main)));
+            let s = ui.spot(r, tr("Quick settings"), 16.0 * st.cfg.look.corners / 100.0, Act::Toggle(What::Quick(Quick::Main)));
             s.alt = Act::Open(What::Menu(Menu::Bar));
             s.detail = parts.join(", ");
         }
@@ -1944,9 +1970,9 @@ fn draw_track_text_swap(ui: &mut Ui, r: Rect, tx: &crate::track_tx::TrackTx, new
 }
 
 // custom: track_tx (Dot-Noise Image Resolve)
-fn draw_cover_resolve(ui: &mut Ui, r: Rect, tx: &crate::track_tx::TrackTx, new_cover: Option<&smooth_compose::Bitmap>, app_id: &str) {
+fn draw_cover_resolve(ui: &mut Ui, r: Rect, radius: f32, tx: &crate::track_tx::TrackTx, new_cover: Option<&smooth_compose::Bitmap>, app_id: &str) {
     let frame = tx.cover_frame();
-    ui.p.with_rounded_clip(r, 9.0, |p| {
+    ui.p.with_rounded_clip(r, radius, |p| {
         if frame.old_alpha > 0.01 {
             if let Some(old) = tx.old_cover() {
                 p.with_blur(r, frame.old_blur, frame.old_alpha, 1.0, |bp| {
@@ -2051,8 +2077,8 @@ fn draw_lyric(ui: &mut Ui, r: Rect, lyric: &LyricView, accent: Color, c: Palette
             };
 
             // Layer 3: Dual-halo bloom (outer wide + inner tight) cached as GPU/D2D Gaussian-blurred glyph bitmaps.
-            // Skip during heavy line defocus blur so we never nest BeginDraw() on the shared scratch DC.
-            if blur < 0.15 {
+            // Skip during heavy line defocus blur or Windows High Contrast.
+            if blur < 0.15 && c.edge.is_none() {
                 for (i, w) in lyric.words.iter().enumerate() {
                     if lyric.now_ms < w.start_ms {
                         continue;
@@ -2087,7 +2113,8 @@ fn draw_lyric(ui: &mut Ui, r: Rect, lyric: &LyricView, accent: Color, c: Palette
 
             // Layers 1 & 2: Per-word spring lift/scale + single-pass soft-edge linear gradient wipe.
             let lit_style = Ui::style(LYRIC_SIZE, LYRIC_WEIGHT, c.text.alpha(if blur < 0.15 { alpha } else { 1.0 }), Align::Left);
-            let dim_col = c.text.alpha(LYRIC_UNLIT_ALPHA * if blur < 0.15 { alpha } else { 1.0 });
+            let unlit_base = if c.edge.is_some() { 1.0 } else if c.dark { LYRIC_UNLIT_ALPHA } else { LYRIC_UNLIT_ALPHA.max(c.faint.a) };
+            let dim_col = c.text.alpha(unlit_base * if blur < 0.15 { alpha } else { 1.0 });
             ui.p.with_blur(lr, blur, alpha, line_scale, |p| {
                 for (i, w) in lyric.words.iter().enumerate() {
                     let wx = r.x + xs[i] - scroll_x;
@@ -2264,6 +2291,7 @@ mod tests {
         let sh = smooth_compose::Gfx::fonts().unwrap();
         let ctx = Ctx { apps: 4, monitor: 0, w: 1920.0, h: 1080.0, alone: false };
         let mut st = State::new(Default::default(), plain());
+        st.cfg.custom.music_apps_only = false;
         st.cfg.status.seconds = true;
         st.battery = Some(smooth_platform::power::Battery { percent: 100, charging: false, plugged: true, saver: false, minutes: None });
         st.track = Some(crate::state::tests::track("player", true));

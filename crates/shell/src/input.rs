@@ -416,11 +416,11 @@ impl App {
         if over_pill && !self.motion.reduced && self.st.cfg.custom.liquid_glass && self.st.cfg.custom.liquid_glass_sheen {
             if let (Some((x, y)), Some(s)) = (at, self.screens[n].surface(Slot::Bar(Island::Pill))) {
                 let k = self.screens[n].scale;
-                s.glass.sheen_at((x - s.rect.x) * k, (y - s.rect.y) * k, true);
+                s.glass.sheen_at((x - s.rect.x) * k, (y - s.rect.y) * k, true, self.motion.popover());
             }
         } else if over_pill {
             if let Some(s) = self.screens[n].surface(Slot::Bar(Island::Pill)) {
-                s.glass.sheen_at(0.0, 0.0, false);
+                s.glass.sheen_at(0.0, 0.0, false, self.motion.popover());
             }
         }
         if hit == self.hover {
@@ -439,7 +439,7 @@ impl App {
                     self.screens[k].lift(&self.st, i, false, self.motion);
                     if i == Island::Pill {
                         if let Some(s) = self.screens[k].surface(Slot::Bar(Island::Pill)) {
-                            s.glass.sheen_at(0.0, 0.0, false);
+                            s.glass.sheen_at(0.0, 0.0, false, self.motion.popover());
                         }
                     }
                 }
@@ -465,7 +465,9 @@ impl App {
             // custom: show_desktop
             if slot == Slot::Desktop {
                 self.screens[n].hover_desktop(&self.st, true, self.motion);
-                self.after(Tick::DesktopPeek, 400);
+                if self.st.cfg.bar.peek {
+                    self.after(Tick::DesktopPeek, 400);
+                }
             }
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
@@ -551,7 +553,11 @@ impl App {
         self.hide_tip();
         if self.dropping {
             let to = hit.zip(spot).and_then(|((w, slot, _), s)| reach(&self.st, self.screens[self.index(w)?].m.id, slot, &s.0));
-            if to.is_some() {
+            // When custom `drag_app_preview` is active, `Tick::DragHover` owns app-preview & window-raise
+            // so avoid scheduling a competing `Tick::Tip` for those targets.
+            let handled_by_custom = self.st.cfg.custom.drag_app_preview
+                && matches!(to, Some(Reach::Window(_) | Reach::Panel(What::Windows(_))));
+            if to.is_some() && !handled_by_custom {
                 self.after(Tick::Tip, 450);
             }
             return;
@@ -615,6 +621,7 @@ impl App {
         if self.dropping {
             // It comes forward, so that the file can be dropped there. Nothing is started or put away.
             match reach(&self.st, mon, slot, &s.act) {
+                Some(Reach::Panel(What::Windows(_)) | Reach::Window(_)) if self.st.cfg.custom.drag_app_preview => {}
                 Some(Reach::Panel(w)) => self.open_soft(w, mon, r),
                 // The same button brings the windows back, so not a second time.
                 Some(Reach::Desktop) => {

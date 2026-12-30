@@ -23,8 +23,9 @@ fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
     [(h.stash, Tab::Stash), (h.todo, Tab::Todo), (h.notifications, Tab::Notes)].into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
-fn has_lyrics(st: &State) -> bool {
-    st.cfg.pill.lyrics && st.music().is_some()
+fn has_lyrics(_st: &State) -> bool {
+    // Upstream LRCLIB tab disabled in favor of custom Spotify synced lyrics.
+    false
 }
 /// The tab on show; the chosen one may have been switched off.
 fn tab(st: &State) -> Option<Tab> {

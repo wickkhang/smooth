@@ -1,6 +1,5 @@
 //! The program: one thread that waits, hears what happened, changes the state and repaints
 //! what the change touched. Between events it sleeps.
-use crate::ask::Audience;
 use crate::icons::FACE;
 use crate::jobs::{self, Link, Loader, Msg};
 use crate::overlay::{floats, in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
@@ -8,19 +7,19 @@ use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
 use crate::ui::g;
 use crate::update::Answer;
-use crate::views::{self, bar, topic};
+use crate::views::{self, topic};
 use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::blink::{Blinks, REST};
 use smooth_core::color::Color;
 use smooth_core::config::{
-    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
+    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, StartButton, Symbol, TellOn, Theme, Tile,
 };
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::{comma, pair, tr};
 use smooth_core::jumps::{has_recent, Group};
-use smooth_core::lyrics::{self, Song};
+use smooth_core::lyrics::Song;
 use smooth_core::release::{Memory, News, Version};
 use smooth_core::stash::StashKind;
 use smooth_core::store::{self, KeptTimer};
@@ -182,6 +181,7 @@ const HABITS: &str = "habits.json";
 
 /// Where the agents of a program come from.
 #[derive(Default)]
+#[allow(dead_code)]
 struct AgentsOf {
     /// When these were last written.
     at: Vec<Option<(u64, SystemTime)>>,
@@ -297,6 +297,7 @@ pub struct App {
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
     /// The files with limits of one's own.
+    #[allow(dead_code)]
     sources: Vec<(String, Option<os::files::Watch>)>,
     agents: [AgentsOf; Maker::ALL.len()],
     /// The app whose message was clicked, and the window that was in front then.
@@ -376,6 +377,7 @@ pub struct App {
     /// Whether the volume of single programs can be seen.
     mixing: bool,
     /// Songs whose words were asked for, `None` until there is an answer.
+    #[allow(dead_code)]
     songs: HashMap<String, Option<Vec<Song>>>,
     /// The song to ask for next.
     wish: String,
@@ -442,6 +444,7 @@ fn power_source_changed(before: Option<power::Battery>, after: Option<power::Bat
     before.map(|b| (b.plugged, b.saver)) != after.map(|b| (b.plugged, b.saver))
 }
 /// What a song is remembered by.
+#[allow(dead_code)]
 fn song_key(t: &media::Track) -> String {
     format!("{}\n{}", t.title, t.artist)
 }
@@ -619,23 +622,19 @@ impl App {
         wins::watch(a.link.post(Msg::Windows));
         wins::watch_xbox(a.link.post(Msg::Xbox));
         os::privacy::watch(a.link.post(Msg::InUse));
-        if a.st.cfg.alerts.downloads {
-            os::downloads::watch(a.link.post(Msg::Downloaded));
-        }
+        // Downloads watcher, AI sources watcher, Limits/Agents timers & keyboard watcher disabled.
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
         let link = a.link.clone();
         // To the very end.
         std::mem::forget(os::files::watch(&util::data_dir(), move || link.send(Msg::DataChanged)));
-        a.watch_sources();
         a.refresh_apps();
         os::wallpaper::watch(a.link.post(|()| Msg::DesktopChanged));
         a.wallpaper();
         a.power();
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Look] {
             a.at(t, now);
         }
-        a.look_at_keyboard();
         a.look_for_drives();
         a.arrived();
         if !a.st.cfg.general.welcomed && !run.hands_off {
@@ -789,13 +788,13 @@ impl App {
                 self.dirty |= topic::MEDIA;
             }
         } else {
-            let (changed, _) = crate::eq_morph::step_levels_display(&mut self.st.levels, &self.st.levels_target, eq_dt, playing);
+            let (changed, _) = crate::eq_morph::step_levels_display(&mut self.st.levels, &self.st.levels_target, eq_dt, playing, self.st.cfg.custom.eq_delay_ms);
             if changed {
                 self.dirty |= topic::MEDIA;
             }
         }
         if let Some(tx) = &mut self.st.track_tx {
-            if tx.advance(now) {
+            if tx.advance(now, self.motion.k()) {
                 self.st.track_tx = None;
             }
             self.dirty |= topic::MEDIA;
@@ -907,7 +906,10 @@ impl App {
                 let _ = self.to.stats.send(None);
             }
         }
-        if !(self.st.cfg.status.seconds && self.st.cfg.status.shows(Symbol::Clock) && self.shows(|i| i == Island::Status)) {
+        let shows_clock = self.shows(|i| i == Island::Status)
+            || (self.st.cfg.custom.dynamic_island && self.shows(|i| i == Island::Pill))
+            || self.screens.iter().any(|s| s.ctx.alone && s.side.shows(Island::Pill));
+        if !(self.st.cfg.status.seconds && self.st.cfg.status.shows(Symbol::Clock) && shows_clock) {
             self.cancel(Tick::Clock);
         } else if !self.waiting(Tick::Clock) {
             self.after(Tick::Clock, 0);
@@ -1237,28 +1239,8 @@ impl App {
                     self.after(Tick::Github, minutes * 60_000);
                 }
             }
-            Tick::Limits => {
-                let by = match self.panel() {
-                    Some(What::Widget(Island::Ai) | What::Settings(Page::Ai)) => Audience::Panel,
-                    _ if self.shows(|i| i == Island::Ai) => Audience::Bar,
-                    _ => Audience::Nobody,
-                };
-                jobs::limits(&self.link, &self.st.cfg.ai, by);
-                self.after(Tick::Limits, if self.st.cfg.bar.zone(Island::Ai).is_some() { 60_000 } else { 600_000 });
-            }
-            Tick::Agents => {
-                Maker::ALL.into_iter().for_each(|by| self.look_at_agents(by));
-                if self.st.cfg.alerts.any_agents() {
-                    self.after(Tick::Agents, self.pause());
-                }
-            }
-            Tick::Update => {
-                if self.st.cfg.general.updates {
-                    if !self.st.update.busy() {
-                        crate::update::look(&self.link);
-                    }
-                    self.after(Tick::Update, LOOK);
-                }
+            Tick::Limits | Tick::Agents | Tick::Update => {
+                // Disabled: AI limits/agents polling and upstream GitHub auto-update checks.
             }
             Tick::Clean if self.st.update.busy() => {}
             Tick::Clean => crate::update::clean(),
@@ -1535,23 +1517,12 @@ impl App {
             jobs::drives(&self.link);
         }
     }
-    /// See what the window in front is typed into with, if anybody can see the answer.
+    /// Keyboard layout indicator & background watcher disabled.
     pub fn look_at_keyboard(&mut self) {
-        let on = self.st.cfg.status.keyboard != Shows::Never && self.st.cfg.status.names_keyboard(&keyboard::ids());
-        let seen = on && self.visible && !self.game;
-        let two_ways = self.st.keyboard.layouts.iter().any(|l| smooth_core::keyboard::writes_two_ways(l.id));
-        keys::LANGUAGE.store(seen as u8 + (seen && two_ways) as u8, Relaxed);
-        if !on {
-            if self.to.keyboard.take().is_some() {
-                self.st.keyboard = Default::default();
-                self.dirty |= topic::KEYBOARD;
-            }
-            return;
-        }
-        if seen {
-            // Our menu has the keyboard only for a moment, and is about the window behind it.
-            let window = if self.shown.menu.is_some() && self.before != 0 { self.before } else { wins::foreground() };
-            self.ask_keyboard(keyboard::Ask::Look(window));
+        keys::LANGUAGE.store(0, Relaxed);
+        if self.to.keyboard.take().is_some() {
+            self.st.keyboard = Default::default();
+            self.dirty |= topic::KEYBOARD;
         }
     }
     fn ask_keyboard(&mut self, a: keyboard::Ask) {
@@ -1715,7 +1686,7 @@ impl App {
             if self.motion.reduced {
                 st.levels = [0.0; os::audio::EQ_BINS];
             }
-        } else if track_changed && !self.motion.reduced {
+        } else if track_changed && !self.motion.reduced && st.pal.edge.is_none() {
             let now = Instant::now();
             let explicit_dir = self
                 .last_media_dir
@@ -1779,18 +1750,8 @@ impl App {
                     self.track(t);
                 }
             }
-            Msg::Songs(key, found) => {
-                if found.is_some() {
-                    self.songs.insert(key, found);
-                } else {
-                    self.songs.remove(&key);
-                    if self.st.music().is_some_and(|t| song_key(t) == key) {
-                        // Not at once, or a server in trouble would hear from us all the time.
-                        self.wish = key;
-                        self.later(Tick::Lyrics, 60_000);
-                    }
-                }
-                self.lyrics();
+            Msg::Songs(_key, _found) => {
+                // Upstream LRCLIB pipeline disabled in favor of custom Spotify synced lyrics.
             }
             Msg::Lyrics((gen, data)) => {
                 // custom: spotify_lyrics
@@ -2098,7 +2059,7 @@ impl App {
                 self.limits();
             }
             // Not at once, as many write in pieces.
-            Msg::MoreLimits => self.after(Tick::Limits, 1000),
+            Msg::MoreLimits => {}
             Msg::Release(a) => self.newest(a),
             Msg::Fetched(v) => {
                 if st.update.busy() {
@@ -2354,39 +2315,17 @@ impl App {
         self.look_around();
     }
 
-    /// The words that go with what is playing, as far as they are known. Who skips through a list wants none of them, so
-    /// nobody is asked before a song has played for a moment.
+    /// Upstream LRCLIB lyrics pipeline is disabled; custom Spotify synced lyrics handle pill lyrics.
     fn lyrics(&mut self) {
-        let song = self.st.music().filter(|t| self.st.cfg.pill.lyrics && t.duration > 0.0);
-        let found = song.and_then(|t| Some((self.songs.get(&song_key(t))?, t.duration)));
-        let lines = found.and_then(|(all, length)| Some(lyrics::pick(all.as_ref()?, length).map_or_else(|| [].into(), |s| s.lines.clone())));
-        let wish = song.filter(|t| found.is_none() && t.playing && !self.run.hands_off).map(song_key).unwrap_or_default();
-        if wish != self.wish {
-            self.cancel(Tick::Lyrics);
-            if !wish.is_empty() {
-                self.after(Tick::Lyrics, 1200);
-            }
-            self.wish = wish;
-        }
-        if lines != self.st.lyrics {
-            self.st.lyrics = lines;
+        self.cancel(Tick::Lyrics);
+        self.cancel(Tick::Line);
+        self.wish.clear();
+        if self.st.lyrics.take().is_some() {
             self.dirty |= topic::MEDIA;
         }
     }
-    /// Once for each song.
-    fn ask_lyrics(&mut self) {
-        let key = std::mem::take(&mut self.wish);
-        let Some(t) = self.st.music().filter(|t| song_key(t) == key) else { return };
-        let url = lyrics::address(&t.title, &t.artist, t.duration);
-        if self.songs.len() > 200 {
-            self.songs.clear();
-        }
-        self.songs.insert(key.clone(), if url.is_some() { None } else { Some(vec![]) });
-        if let Some(url) = url {
-            jobs::songs(&self.link, key, url);
-        }
-        self.lyrics();
-    }
+    /// Upstream LRCLIB fetch disabled.
+    fn ask_lyrics(&mut self) {}
     /// Whether a panel with the music card is open.
     pub fn music_card(&self) -> bool {
         matches!(self.panel(), Some(What::Home | What::Player))
@@ -2409,17 +2348,9 @@ impl App {
     fn progress(&self) -> bool {
         self.st.cfg.pill.progress && self.sees_music()
     }
-    /// The screen where the pointer is on music in the pill, and how wide that is. On an upright bar the pill has more to
-    /// say than there is room for, whatever it is.
+    /// Hover media transport keys on the pill (`pill.keys`) are disabled to preserve smooth custom EQ/lyrics animations.
     fn over_music(&self) -> Option<(isize, f32)> {
-        let (win, slot @ Slot::Bar(Island::Pill), _) = self.hover? else { return None };
-        let s = self.screens.iter().find(|s| s.input == win)?;
-        let f = s.surface(slot).filter(|f| f.what == What::Island(Island::Pill))?;
-        let what = self.st.pill(s.m.id);
-        if s.edge.upright() {
-            return matches!(what, Pill::Media | Pill::Timer | Pill::Next(..) | Pill::Agents).then(|| (s.m.id, bar::pill_width(&self.st, &self.gfx.shared, s.ctx)));
-        }
-        (self.st.cfg.pill.keys && what == Pill::Media).then_some((s.m.id, f.rect.w))
+        None
     }
     /// Its keys come when the pointer rests there, not when it passes by, and go with it.
     pub fn media_keys(&mut self) {
@@ -3250,10 +3181,9 @@ impl App {
         self.banners();
         self.dirty |= topic::NOTES;
     }
-    /// What we show needs no banner of Windows. While we may not read it, there is only the banner.
+    /// Never hide Windows notification banners (`alerts.only_ours` disabled).
     fn banners(&self) {
-        let off = self.st.cfg.hides_banners() && !self.st.notes_denied && !self.run.trial && !self.run.hands_off;
-        if wins::NO_BANNERS.swap(off, Relaxed) && !off {
+        if wins::NO_BANNERS.swap(false, Relaxed) {
             wins::let_banner();
         }
     }
@@ -3304,16 +3234,8 @@ impl App {
     }
     /// Whoever only flashes says nothing, but can be named.
     fn flashes(&mut self, id: &str) {
-        let told = self.st.toast.as_ref().is_some_and(|t| self.st.sender(&t.note) == id);
-        let alerts = &self.st.cfg.alerts;
-        if alerts.flashing && !told && !alerts.muted.iter().chain(&alerts.no_flash).any(|m| m == id) {
-            let app = self.st.app_name(id);
-            let body = tr("Wants your attention").into();
-            self.toast(notify::Note { id: 0, app: app.clone(), aumid: id.into(), title: app, body, at: util::now(), face: None, click: None, source: None, tray: None, asks: false });
-            if let Some(t) = self.st.toast.as_mut().filter(|t| t.note.aumid == id) {
-                t.to = To::Flash;
-            }
-        }
+        // Flashing-window toast alerts (`alerts.flashing`) disabled.
+        let _ = id;
     }
     /// An icon in the notification area went blank. Some messengers let it blink when somebody writes.
     fn blank(&mut self, i: tray::Icon) {
@@ -3525,6 +3447,7 @@ impl App {
         }
     }
     /// Asks for the agents of a program when it has written something, or forgets them when nobody wants to know.
+    #[allow(dead_code)]
     fn look_at_agents(&mut self, by: Maker) {
         /// How often to look without a sign. A session of GitHub Copilot may be new, and one of any program may have died without a word.
         const AGAIN: Duration = Duration::from_secs(15);
@@ -3604,8 +3527,8 @@ impl App {
             crate::install::refresh();
             let _ = store::save(&crate::update::memory_file(), &self.memory);
         }
-        // Whoever has just updated may ask at once what is new. Otherwise there is no hurry, and maybe no network yet.
-        self.after(Tick::Update, if news == Some(News::Updated) { 1000 } else { 40_000 });
+        // Upstream GitHub auto-update check disabled for custom fork.
+        let _ = news;
         // By then the old copy has seen that this one is well.
         self.after(Tick::Clean, 40_000);
         let own = own.to_string();
@@ -3778,9 +3701,6 @@ impl App {
         }
         if was.alerts.downloads != now.alerts.downloads {
             os::downloads::stop();
-            if now.alerts.downloads {
-                os::downloads::watch(self.link.post(Msg::Downloaded));
-            }
         }
         if was.pill != now.pill {
             self.lyrics();
@@ -3805,7 +3725,7 @@ impl App {
         if was.custom.liquid_glass_sheen != now.custom.liquid_glass_sheen && !now.custom.liquid_glass_sheen {
             for s in &self.screens {
                 if let Some(pill) = s.surface(Slot::Bar(Island::Pill)) {
-                    pill.glass.sheen_at(0.0, 0.0, false);
+                    pill.glass.sheen_at(0.0, 0.0, false, self.motion.popover());
                 }
             }
         }
@@ -3839,22 +3759,9 @@ impl App {
             self.to.badges = now.bar.badges.then(|| badges::start(self.link.post(Msg::Numbers)));
             self.st.numbers.clear();
         }
-        if was.status.keyboard != now.status.keyboard {
-            self.look_at_keyboard();
-        }
         if (was.search.folders, was.search.apps_as) != (now.search.folders, now.search.apps_as) {
             self.apps_at = None;
             self.refresh_apps();
-        }
-        if Maker::ALL.iter().any(|m| was.alerts.of(*m) != now.alerts.of(*m)) {
-            self.after(Tick::Agents, 0);
-        }
-        if was.ai != now.ai {
-            self.watch_sources();
-            self.after(Tick::Limits, 0);
-        }
-        if now.general.updates && !was.general.updates {
-            self.look_for_update();
         }
         if was.feeds.github != now.feeds.github {
             self.st.github.clear();
@@ -3885,6 +3792,7 @@ impl App {
         self.dirty = topic::ALL;
     }
 
+    #[allow(dead_code)]
     fn watch_sources(&mut self) {
         let files: Vec<&String> = self.st.cfg.ai.sources.iter().filter(|s| !s.starts_with("https://")).collect();
         self.sources.retain(|w| files.contains(&&w.0));
@@ -4119,7 +4027,7 @@ impl App {
             }
             return;
         }
-        if self.st.eq_morph.set_mode(mode, self.motion.reduced, Instant::now()) {
+        if self.st.eq_morph.set_mode(mode, self.motion, Instant::now()) {
             self.dirty |= topic::MEDIA;
         }
     }

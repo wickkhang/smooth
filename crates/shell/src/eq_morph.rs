@@ -2,7 +2,7 @@
 //! single interruptible spring `w`, and unified 40-bar symmetric topology layout.
 use crate::state::State;
 use smooth_core::{rect, Rect};
-use smooth_motion::{Animated, Spring};
+use smooth_motion::{Animated, Motion, Spring, Style};
 use std::time::{Duration, Instant};
 
 // === EQ 5-TO-40 MORPH TUNING ===
@@ -44,7 +44,7 @@ pub const MAX_FRAME_DT_S: f32 = 0.050;
 /// Smoothly interpolate displayed EQ levels toward `target` using `dt`-independent exponential smoothing.
 /// Returns `(changed, still_moving)` so the caller only marks `topic::MEDIA` dirty when visible pixels changed
 /// and disarms `FramePacer` once settled.
-pub fn step_levels_display(cur: &mut [f32; EQ_BINS], target: &[f32; EQ_BINS], dt: f32, playing: bool) -> (bool, bool) {
+pub fn step_levels_display(cur: &mut [f32; EQ_BINS], target: &[f32; EQ_BINS], dt: f32, playing: bool, delay_ms: i32) -> (bool, bool) {
     let dt = dt.clamp(0.0, MAX_FRAME_DT_S);
     if dt <= 0.0 {
         let moving = cur.iter().zip(target).any(|(&c, &t)| {
@@ -53,8 +53,9 @@ pub fn step_levels_display(cur: &mut [f32; EQ_BINS], target: &[f32; EQ_BINS], dt
         });
         return (false, moving);
     }
-    let a_up = 1.0 - (-dt / EQ_ATTACK_TAU_S).exp();
-    let tau_down = if playing { EQ_DECAY_TAU_S } else { EQ_PAUSE_DECAY_TAU_S };
+    let tau_scale = (delay_ms.clamp(0, 120) as f32 / 25.0).max(0.05);
+    let a_up = 1.0 - (-dt / (EQ_ATTACK_TAU_S * tau_scale)).exp();
+    let tau_down = if playing { EQ_DECAY_TAU_S * tau_scale } else { EQ_PAUSE_DECAY_TAU_S };
     let a_down = 1.0 - (-dt / tau_down).exp();
     let mut changed = false;
     let mut still_moving = false;
@@ -144,6 +145,7 @@ pub struct EqMorph {
     w_cached: f32,
     artist_w_cached: f32,
     lw_cached: f32,
+    motion: Motion,
     active: bool,
 }
 
@@ -163,6 +165,7 @@ impl Default for EqMorph {
             w_cached: 0.0,
             artist_w_cached: 0.0,
             lw_cached: 0.0,
+            motion: Motion::default(),
             active: false,
         }
     }
@@ -217,13 +220,14 @@ impl EqMorph {
     }
 
     /// Redirect the interruptible spring toward `mode`. Returns `true` if state changed.
-    pub fn set_mode(&mut self, mode: MediaPillMode, reduced: bool, now: Instant) -> bool {
+    pub fn set_mode(&mut self, mode: MediaPillMode, motion: Motion, now: Instant) -> bool {
         let new_target = if mode == MediaPillMode::FullEq { 1.0 } else { 0.0 };
         let new_lw_target = match mode {
             MediaPillMode::LyricsSync => 1.0,
             MediaPillMode::Metadata => 0.0,
             MediaPillMode::FullEq => self.lyric_w_target,
         };
+        self.motion = motion;
         if (new_target - self.target).abs() < 1e-4 && (new_lw_target - self.lyric_w_target).abs() < 1e-4 {
             return false;
         }
@@ -236,7 +240,7 @@ impl EqMorph {
         self.target = new_target;
         self.lyric_w_target = new_lw_target;
 
-        if reduced {
+        if motion.reduced {
             self.spring.set(new_target);
             self.artist_spring.set(new_target);
             self.lyric_w.set(new_lw_target);
@@ -249,11 +253,13 @@ impl EqMorph {
             return true;
         }
 
-        let sp = Spring::new(std::f32::consts::TAU / MORPH_RESPONSE_S, MORPH_DAMPING);
+        let k = motion.k();
+        let damp = if motion.style == Style::Calm { 1.0 } else { MORPH_DAMPING };
+        let sp = Spring::new((std::f32::consts::TAU / MORPH_RESPONSE_S) * k, damp);
         self.spring.go(self.scaled_now, new_target, Some(sp));
         self.lyric_w.go(self.scaled_now, new_lw_target, Some(sp));
         if target_changed {
-            self.artist_delay_left_s = TEXT_ARTIST_DELAY_MS * 0.001;
+            self.artist_delay_left_s = (TEXT_ARTIST_DELAY_MS * 0.001) / k;
             self.artist_pending_target = Some(new_target);
         }
         self.w_cached = self.spring.value(self.scaled_now).clamp(0.0, 1.0);
@@ -296,7 +302,8 @@ impl EqMorph {
             } else {
                 self.artist_delay_left_s = 0.0;
                 self.artist_pending_target = None;
-                let sp = Spring::new(std::f32::consts::TAU / MORPH_RESPONSE_S, MORPH_DAMPING);
+                let damp = if self.motion.style == Style::Calm { 1.0 } else { MORPH_DAMPING };
+                let sp = Spring::new((std::f32::consts::TAU / MORPH_RESPONSE_S) * self.motion.k(), damp);
                 self.artist_spring.go(self.scaled_now, pending, Some(sp));
             }
         }
@@ -456,7 +463,7 @@ mod tests {
     fn spring_is_interruptible_and_width_never_jumps() {
         let mut m = EqMorph::default();
         let mut now = Instant::now();
-        m.set_mode(MediaPillMode::FullEq, false, now);
+        m.set_mode(MediaPillMode::FullEq, Motion::default(), now);
         for _ in 0..8 {
             now += Duration::from_millis(16);
             m.advance(now);
@@ -465,9 +472,9 @@ mod tests {
         assert!(w_mid > 0.1 && w_mid < 0.95);
         let cw_before = m.content_w(140.0);
         // Interrupt mid-flight toward LyricsSync, then immediately toward Metadata
-        m.set_mode(MediaPillMode::LyricsSync, false, now);
+        m.set_mode(MediaPillMode::LyricsSync, Motion::default(), now);
         assert!((m.content_w(140.0) - cw_before).abs() < 0.5);
-        m.set_mode(MediaPillMode::Metadata, false, now);
+        m.set_mode(MediaPillMode::Metadata, Motion::default(), now);
         assert!((m.content_w(140.0) - cw_before).abs() < 0.5);
     }
 
@@ -479,7 +486,7 @@ mod tests {
             let mut cur = [1.0; EQ_BINS];
             let target = [0.0; EQ_BINS];
             for _ in 0..steps {
-                step_levels_display(&mut cur, &target, dt, false);
+                step_levels_display(&mut cur, &target, dt, false, 25);
             }
             cur[0]
         };

@@ -1,7 +1,7 @@
 //! Control Panel container transform, interruptible spring driver, content choreography & motion blur.
 use smooth_core::config::Edge;
 use smooth_core::{rect, Rect};
-use smooth_motion::{Animated, Spring};
+use smooth_motion::{Animated, Motion, Spring, Style};
 use std::time::{Duration, Instant};
 
 // === CONTROL PANEL ANIMATION TUNING ===
@@ -48,6 +48,7 @@ pub struct QuickFrame {
     pub anchor_local: (f32, f32),
     /// `+1.0` when bar is at bottom (items rise up from bottom), `-1.0` when bar is at top.
     pub dir_from_anchor: f32,
+    pub speed_k: f32,
 }
 
 impl QuickFrame {
@@ -55,9 +56,10 @@ impl QuickFrame {
     /// Returns `(opacity, scale, offset_y)`.
     pub fn item_state(&self, index: usize, total: usize) -> (f32, f32, f32) {
         let p = self.progress.clamp(0.0, 1.0);
+        let k = self.speed_k.max(0.1);
         if self.open {
-            let delay_ms = (index as f32 * STAGGER_STEP_MS).min(MAX_TOTAL_STAGGER_MS);
-            let delay_frac = delay_ms / (OPEN_RESPONSE * 1000.0);
+            let delay_ms = (index as f32 * STAGGER_STEP_MS).min(MAX_TOTAL_STAGGER_MS) / k;
+            let delay_frac = delay_ms / ((OPEN_RESPONSE / k) * 1000.0);
             let start = (CONTENT_REVEAL_START + delay_frac).min(0.85);
             let raw = ((p - start) / (1.0 - start).max(0.15)).clamp(0.0, 1.0);
             let t = 1.0 - (1.0 - raw).powi(3); // ease-out cubic
@@ -66,8 +68,8 @@ impl QuickFrame {
             (t, scale, offset_y)
         } else {
             let rev_i = total.saturating_sub(1).saturating_sub(index);
-            let rev_delay_ms = (rev_i as f32 * 10.0).min(60.0);
-            let rev_delay = rev_delay_ms / (CLOSE_RESPONSE * 1000.0) * 0.25;
+            let rev_delay_ms = (rev_i as f32 * 10.0).min(60.0) / k;
+            let rev_delay = rev_delay_ms / ((CLOSE_RESPONSE / k) * 1000.0) * 0.25;
             let span = (1.0 / EXIT_CONTENT_SPEED_MULT).clamp(0.25, 0.55);
             let exit_floor = 1.0 - span;
             let t = ((p - exit_floor - rev_delay) / span).clamp(0.0, 1.0);
@@ -97,6 +99,7 @@ pub struct QuickTransition {
     pub anchor_radius: f32,
     pub panel_radius: f32,
     pub edge: Edge,
+    motion: Motion,
     spatial: Animated,
     effects: Animated,
     last_real: Instant,
@@ -105,7 +108,7 @@ pub struct QuickTransition {
 
 impl QuickTransition {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(anchor_rect: Rect, panel_rect: Rect, anchor_radius: f32, panel_radius: f32, edge: Edge, floating: bool, reduced: bool, now: Instant) -> Self {
+    pub fn new(anchor_rect: Rect, panel_rect: Rect, anchor_radius: f32, panel_radius: f32, edge: Edge, floating: bool, motion: Motion, now: Instant) -> Self {
         let mut tx = Self {
             open: false,
             floating,
@@ -114,12 +117,13 @@ impl QuickTransition {
             anchor_radius,
             panel_radius,
             edge,
+            motion,
             spatial: Animated::new(0.0),
             effects: Animated::new(0.0),
             last_real: now,
             scaled_now: now,
         };
-        tx.set_open(true, reduced, now);
+        tx.set_open(true, motion, now);
         tx
     }
 
@@ -139,24 +143,33 @@ impl QuickTransition {
         }
     }
 
-    pub fn update_rects(&mut self, anchor_rect: Rect, panel_rect: Rect, panel_radius: f32) {
+    pub fn update_rects(&mut self, anchor_rect: Rect, panel_rect: Rect, anchor_radius: f32, panel_radius: f32) {
         self.anchor_rect = anchor_rect;
         self.panel_rect = panel_rect;
+        self.anchor_radius = anchor_radius;
         self.panel_radius = panel_radius;
     }
 
     /// Interruptibly reverse or redirect without resetting position or velocity.
-    pub fn set_open(&mut self, open: bool, reduced: bool, now: Instant) {
+    pub fn set_open(&mut self, open: bool, motion: Motion, now: Instant) {
         self.advance(now);
         self.open = open;
+        self.motion = motion;
         let target = if open { 1.0 } else { 0.0 };
-        if reduced {
+        if motion.reduced {
             self.spatial.set(target);
             self.effects.set(target);
             return;
         }
-        let sp = if open { spring(OPEN_RESPONSE, OPEN_DAMPING) } else { spring(CLOSE_RESPONSE, CLOSE_DAMPING) };
-        let ef = if open { spring(OPEN_RESPONSE, EFFECTS_DAMPING) } else { spring(CLOSE_RESPONSE, EFFECTS_DAMPING) };
+        let k = motion.k();
+        let calm = motion.style == Style::Calm;
+        let (resp, damp) = if open {
+            (OPEN_RESPONSE / k, if calm { 1.0 } else { OPEN_DAMPING })
+        } else {
+            (CLOSE_RESPONSE / k, if calm { 1.0 } else { CLOSE_DAMPING })
+        };
+        let sp = spring(resp, damp);
+        let ef = spring(resp, EFFECTS_DAMPING);
         self.spatial.go(self.scaled_now, target, Some(sp));
         self.effects.go(self.scaled_now, target, Some(ef));
     }
@@ -173,20 +186,21 @@ impl QuickTransition {
         self.advance(now);
         let (p, vel) = self.spatial.at(self.scaled_now);
         let (e, _) = self.effects.at(self.scaled_now);
-        let p_clamped = p.clamp(0.0, 1.08);
+        let max_p = if self.motion.style == Style::Calm { 1.0 } else { 1.08 };
+        let p_clamped = p.clamp(0.0, max_p);
         let e_clamped = e.clamp(0.0, 1.0);
 
         let r = lerp_rect(self.anchor_rect, self.panel_rect, p_clamped);
         let radius = lerp(self.anchor_radius, self.panel_radius, p_clamped.clamp(0.0, 1.0));
 
-        // Directional Motion Blur (vertical Y axis) from actual pixel velocity.
+        // Directional Motion Blur (vertical Y axis) from actual pixel velocity, DPI-scaled.
         let travel_px = (self.panel_rect.h - self.anchor_rect.h).abs() * scale;
         let vel_px = (vel * travel_px).abs();
-        let raw_motion = (vel_px * MOTION_BLUR_SCALE).clamp(0.0, MAX_MOTION_BLUR);
+        let raw_motion = (vel_px * MOTION_BLUR_SCALE).clamp(0.0, MAX_MOTION_BLUR * scale);
         let motion_sigma = if raw_motion < BLUR_OFF_THRESHOLD { 0.0 } else { raw_motion };
 
-        // Gaussian Blur Bridge: bell curve peaking mid-transition, 0 at endpoints.
-        let raw_bridge = (4.0 * e_clamped * (1.0 - e_clamped)).max(0.0).powf(1.2) * BRIDGE_BLUR_MAX;
+        // Gaussian Blur Bridge: bell curve peaking mid-transition, 0 at endpoints, DPI-scaled.
+        let raw_bridge = (4.0 * e_clamped * (1.0 - e_clamped)).max(0.0).powf(1.2) * (BRIDGE_BLUR_MAX * scale);
         let bridge_sigma = if raw_bridge < BLUR_OFF_THRESHOLD { 0.0 } else { raw_bridge };
 
         let anchor_local = (self.anchor_rect.cx() - self.panel_rect.x, self.anchor_rect.cy() - self.panel_rect.y);
@@ -197,7 +211,7 @@ impl QuickTransition {
             radius,
             motion_sigma,
             bridge_sigma,
-            frame: QuickFrame { progress: p.clamp(0.0, 1.0), open: self.open, anchor_local, dir_from_anchor },
+            frame: QuickFrame { progress: p.clamp(0.0, 1.0), open: self.open, anchor_local, dir_from_anchor, speed_k: self.motion.k() },
         }
     }
 }
@@ -211,11 +225,11 @@ mod tests {
         let t0 = Instant::now();
         let anchor = rect(1700.0, 1020.0, 140.0, 44.0);
         let panel = rect(1510.0, 560.0, 384.0, 440.0);
-        let mut tx = QuickTransition::new(anchor, panel, 22.0, 28.0, Edge::Bottom, true, false, t0);
+        let mut tx = QuickTransition::new(anchor, panel, 22.0, 28.0, Edge::Bottom, true, Motion::default(), t0);
         let mid = t0 + Duration::from_millis(120);
         let s1 = tx.sample(mid, 1.0);
         assert!(s1.frame.progress > 0.0 && s1.frame.progress < 1.0);
-        tx.set_open(false, false, mid);
+        tx.set_open(false, Motion::default(), mid);
         let s2 = tx.sample(mid, 1.0);
         assert!((s1.frame.progress - s2.frame.progress).abs() < 1e-3);
         let end = mid + Duration::from_secs(3);

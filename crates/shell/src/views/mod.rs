@@ -91,7 +91,7 @@ pub fn topics(w: &What) -> u32 {
     use smooth_core::config::Island as I;
     use topic::*;
     match w {
-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | KEYBOARD | NET | POWER | WEATHER | PRIVACY,
+        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SECOND | SOUND | LISTS | KEYBOARD | NET | POWER | WEATHER | PRIVACY,
         What::Island(I::Status) => CLOCK | SECOND | NET | SOUND | POWER | WEATHER | PRIVACY | KEYBOARD,
         What::Island(I::Tray) | What::Widget(I::Tray) => TRAY | ICONS,
         What::Island(I::ShowDesktop) => 0,
@@ -322,16 +322,10 @@ mod tests {
         assert_eq!(change(&key(&st, &tip("12 MB/s"), 0), &key(&st, &tip("13 MB/s"), 0)), Change::InPlace);
         assert!(flows(&tip("#ff0000"), &tip("#ff0011")) && !flows(&tip("One icon"), &tip("Another")));
         let pill = |st: &State, monitor| key(st, &What::Island(smooth_core::config::Island::Pill), monitor);
+        st.cfg.custom.music_apps_only = false;
         st.track = Some(crate::state::tests::track("player", true));
         let plain = pill(&st, 1);
         st.keys = Some(Keys { monitor: 1, width: 200.0, hold: false });
         assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::Content, Change::InPlace));
-        // The words take the place of the title, and that of the next line is no news.
-        let line = |at| smooth_core::lyrics::Line { at, text: "La".into() };
-        st.lyrics = Some([line(0.0), line(1.0)].into());
-        let words = pill(&st, 2);
-        assert_eq!((change(&plain, &words), change(&words, &pill(&st, 1))), (Change::Content, Change::Content));
-        st.track.as_mut().unwrap().position = 1.5;
-        assert_eq!(change(&words, &pill(&st, 2)), Change::InPlace);
     }
 }

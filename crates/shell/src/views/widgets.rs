@@ -105,8 +105,13 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             if list.is_empty() {
                 return (PREVIEW.0 + 26.0, (PREVIEW.1 + 26.0 + keys).min(max));
             }
+            if !st.cfg.custom.proportional_previews {
+                let cols = list.len().clamp(1, most);
+                let rows = list.len().max(1).div_ceil(cols);
+                return (cols as f32 * 236.0 + 20.0, (rows as f32 * 176.0 + 20.0 + keys).min(max));
+            }
             let max_w = if st.cfg.bar.edge.upright() { (ctx.w - crate::layout::strip(st) - 36.0).max(PREVIEW.0) } else { (ctx.w - 40.0).min(960.0) };
-            let (_, tw, th) = window_cards(&list, max_w, most, st.cfg.custom.proportional_previews);
+            let (_, tw, th) = window_cards(&list, max_w, most, true);
             ((tw + 26.0).min(ctx.w - 16.0), (th + 26.0 + keys).min(max))
         }
         What::Widget(i) => match i {
@@ -777,11 +782,12 @@ fn app_windows(ui: &mut Ui, id: &str) {
     }
     let most = abreast(st, ui.ctx);
     let max_w = if st.cfg.bar.edge.upright() { (ui.ctx.w - crate::layout::strip(st) - 36.0).max(PREVIEW.0) } else { (ui.ctx.w - 40.0).min(960.0) };
-    let (cards, _, th) = window_cards(&list, max_w, most, st.cfg.custom.proportional_previews);
+    let (cards, tw, th) = window_cards(&list, max_w, most, st.cfg.custom.proportional_previews);
     let avail_h = (area.h - 26.0).max(1.0);
     let sy = if th > avail_h { avail_h / th } else { 1.0 };
+    let x_off = if sy < 1.0 { 13.0 + ((tw - tw * sy) / 2.0).max(0.0) } else { 13.0 };
     for (w, r) in list.iter().zip(cards) {
-        let r = rect(13.0 + r.x, 13.0 + r.y * sy, r.w, r.h * sy);
+        let r = rect(x_off + r.x * sy, 13.0 + r.y * sy, r.w * sy, r.h * sy);
         let on = w.hwnd == st.active;
         if on {
             ui.chosen(r, 15.0, 0.18);
@@ -917,6 +923,7 @@ mod tests {
     fn previews_of_windows_leave_the_icons_of_an_upright_bar_free() {
         use smooth_core::config::Edge;
         let mut st = example();
+        st.cfg.custom.proportional_previews = false;
         for hwnd in 10..16 {
             st.owner.insert(hwnd, "Player".into());
             st.wins.push(Win { hwnd, ..st.wins[0].clone() });

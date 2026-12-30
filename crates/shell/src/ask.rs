@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Asks Claude Code and Codex how much of their limits is used. What they write down by themselves only changes while they are used in a
 //! terminal. They sign in by themselves; Smooth sees percentages and times.
 use smooth_core::usage::{self, Plan, Report};

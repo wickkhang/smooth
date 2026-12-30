@@ -150,7 +150,7 @@ pub struct Motion {
 }
 
 impl Motion {
-    fn k(&self) -> f32 {
+    pub fn k(&self) -> f32 {
         match self.speed {
             Speed::Relaxed => 0.72,
             Speed::Normal => 1.0,

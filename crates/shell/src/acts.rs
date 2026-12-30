@@ -80,9 +80,7 @@ impl App {
     }
     pub fn show_desktop(&mut self) {
         self.close(false);
-        if !taskbar::toggle_desktop() {
-            self.say(tr("Show desktop"), tr("That did not work"));
-        }
+        smooth_platform::desktop::toggle();
     }
     /// Does something with the virtual desktops, or says that Windows did not take it.
     fn at_desks(&mut self, done: impl FnOnce() -> bool) {

@@ -42,6 +42,7 @@ pub static GITHUB: Turn = Turn(AtomicU64::new(0));
 pub static DOCUMENTS: Turn = Turn(AtomicU64::new(0));
 
 /// Everything that arrives from other threads. A number in front is the turn it belongs to.
+#[allow(dead_code)]
 pub enum Msg {
     /// What is pinned in the Start menu of Windows, if it tells.
     StartPins(Option<Vec<smooth_core::tasks::Shortcut>>),
@@ -50,6 +51,7 @@ pub enum Msg {
     Lyrics((u64, Option<Arc<smooth_core::lyrics::SyncedLyrics>>)), // custom: spotify_lyrics
     Players(Vec<os::media::Player>),
     /// Recordings of the song with that key; `None` if nobody answered.
+    #[allow(dead_code)]
     Songs(String, Option<Vec<Song>>),
     Levels([f32; os::audio::EQ_BINS]),
     Sound(os::audio::Sound),
@@ -468,6 +470,7 @@ pub fn weather(link: &Link, t: &Town, air: bool) {
         link.send(Msg::Weather(turn, w))
     });
 }
+#[allow(dead_code)]
 pub fn songs(link: &Link, key: String, url: String) {
     let link = link.clone();
     thread("lyrics", move || {
@@ -545,6 +548,7 @@ pub fn github(link: &Link, user: &str) {
 pub fn claude_file(account: &str) -> PathBuf {
     data_dir().join(if account.is_empty() { "claude.json".into() } else { format!("claude-{account}.json") })
 }
+#[allow(dead_code)]
 fn age(p: &Path) -> Option<i64> {
     Some(p.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
 }
@@ -568,6 +572,7 @@ pub struct Found {
     pub asked: [Outcome; 2],
 }
 
+#[allow(dead_code)]
 pub fn agents(link: &Link, by: Maker) {
     let link = link.clone();
     thread("agents", move || {
@@ -580,6 +585,7 @@ pub fn agents(link: &Link, by: Maker) {
     });
 }
 /// Tells the limits, and asks the programs themselves if what they left is old and somebody would see the answer.
+#[allow(dead_code)]
 pub fn limits(link: &Link, cfg: &Ai, by: Audience) {
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
@@ -602,6 +608,7 @@ pub fn limits(link: &Link, cfg: &Ai, by: Audience) {
     });
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name. `None` if somebody signed in meanwhile.
+#[allow(dead_code)]
 fn read_limits(cfg: &Ai) -> Option<(Vec<Plan>, Found)> {
     let app = claude_app_file();
     let claude = app.is_some();
@@ -656,6 +663,7 @@ fn read_limits(cfg: &Ai) -> Option<(Vec<Plan>, Found)> {
     (since() == codex_since).then(|| (usage::in_order(usage::merge(all)), found))
 }
 /// Tells when a file with limits of one's own changes, for as long as the answer is kept. Others may be written all the time next to it.
+#[allow(dead_code)]
 pub fn watch_source(link: &Link, path: &str) -> Option<os::files::Watch> {
     let (link, path) = (link.clone(), PathBuf::from(path));
     let dir = path.parent()?.to_path_buf();
@@ -669,6 +677,7 @@ pub fn watch_source(link: &Link, path: &str) -> Option<os::files::Watch> {
     })
 }
 /// A page that was asked for before.
+#[allow(dead_code)]
 struct Page {
     url: String,
     text: String,
@@ -676,11 +685,13 @@ struct Page {
     at: Option<Instant>,
 }
 /// A page, asked for at most every five minutes.
+#[allow(dead_code)]
 fn fetched(url: &str) -> String {
     static KEPT: Mutex<Vec<Page>> = Mutex::new(vec![]);
     kept(&KEPT, url, || os::web::get(url).unwrap_or_default())
 }
 /// Nobody waits for a page that somebody else is fetching: a server may take very long, and the other limits have nothing to do with it.
+#[allow(dead_code)]
 fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> String) -> String {
     {
         let mut pages = pages.lock().unwrap();
@@ -696,12 +707,15 @@ fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> String) -> St
     }
     text
 }
+#[allow(dead_code)]
 type Dated = (std::time::SystemTime, PathBuf);
+#[allow(dead_code)]
 fn orca_file() -> Option<Dated> {
     let f = PathBuf::from(std::env::var_os("APPDATA")?).join(r"orca\orca-usage-readings.json");
     Some((f.metadata().ok()?.modified().ok()?, f))
 }
 /// It keeps many readings, so they are only gone through again when there are new ones.
+#[allow(dead_code)]
 fn orca(f: Dated) -> Vec<Plan> {
     static KEPT: Mutex<Option<(Dated, Vec<Plan>)>> = Mutex::new(None);
     let mut kept = KEPT.lock().unwrap();
@@ -714,10 +728,12 @@ fn orca(f: Dated) -> Vec<Plan> {
     }
 }
 /// In the folder of the Claude app: there is one for each edition of it, including MSIX packages.
+#[allow(dead_code)]
 fn claude_app_file() -> Option<Dated> {
     let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
     claude_app_file_in(dir("LOCALAPPDATA").as_deref(), dir("APPDATA").as_deref())
 }
+#[allow(dead_code)]
 fn claude_app_file_in(local: Option<&Path>, roaming: Option<&Path>) -> Option<Dated> {
     const NAME: &str = "plan-usage-history.json";
     let editions = local.into_iter().flat_map(|d| std::fs::read_dir(d.join("Claude-Data")).into_iter().flatten().flatten().map(|e| e.path()));
@@ -732,6 +748,7 @@ fn claude_app_file_in(local: Option<&Path>, roaming: Option<&Path>) -> Option<Da
     let files = editions.chain(msix).chain(roaming.map(|d| d.join("Claude"))).map(|d| d.join(NAME));
     files.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f))).max_by_key(|f| f.0)
 }
+#[allow(dead_code)]
 fn claude_app(f: Dated) -> Option<Plan> {
     // It is written a few times an hour and looked at more often.
     static KEPT: Mutex<Option<(Dated, String)>> = Mutex::new(None);
@@ -742,9 +759,11 @@ fn claude_app(f: Dated) -> Option<Plan> {
     }
     usage::claude_app(&kept.as_ref()?.1, os::util::now())
 }
+#[allow(dead_code)]
 fn codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex")))
 }
+#[allow(dead_code)]
 fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};
     // Year, month, day: the newest folders are the last ones by name.

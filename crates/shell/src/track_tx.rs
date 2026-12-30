@@ -58,7 +58,10 @@ pub fn build_palette(accent: Option<Color>, fallback: Color) -> [Color; 3] {
     let mut out = [Color::WHITE; 3];
     for i in 0..3 {
         let stop = Color::from_hsl((h + HUE_OFFSETS[i]).rem_euclid(360.0), sc, lc);
-        out[i] = stop.mix(PEARL[i], SHIMMER_PEARL_MIX).alpha(1.0);
+        let mixed = stop.mix(PEARL[i], SHIMMER_PEARL_MIX);
+        // Re-clamp HSL after RGB mix so complementary hues (e.g. warm stop + cyan pearl) stay vibrant.
+        let (mh, ms, ml) = mixed.hsl();
+        out[i] = Color::from_hsl(mh, ms.clamp(0.32, 0.85), ml.clamp(0.55, 0.78)).alpha(1.0);
     }
     out
 }
@@ -347,10 +350,10 @@ impl TrackTx {
         }
     }
 
-    /// Advance animation clock with `TIME_SCALE`. Holds in `Breathe` up to `ARTWORK_WAIT_MAX_MS`
+    /// Advance animation clock with `TIME_SCALE` and `speed_k` (`Motion::k()`). Holds in `Breathe` up to `ARTWORK_WAIT_MAX_MS`
     /// while `!new_cover_ready`. Returns `true` when finished.
-    pub fn advance(&mut self, now: Instant) -> bool {
-        let dt_ms = (now.saturating_duration_since(self.last_real).as_secs_f32() * 1000.0).min(50.0) * TIME_SCALE;
+    pub fn advance(&mut self, now: Instant, speed_k: f32) -> bool {
+        let dt_ms = (now.saturating_duration_since(self.last_real).as_secs_f32() * 1000.0).min(50.0) * TIME_SCALE * speed_k.max(0.1);
         self.last_real = now;
         self.wall_ms += dt_ms;
 
@@ -652,7 +655,7 @@ mod tests {
         // Advance into Breathe without artwork.
         for _ in 0..8 {
             now += Duration::from_millis(30);
-            assert!(!tx.advance(now));
+            assert!(!tx.advance(now, 1.0));
         }
         assert_eq!(tx.cover_frame().phase, CoverPhase::Breathe);
         // Supply artwork; should enter Resolve and finish.
@@ -661,7 +664,7 @@ mod tests {
         let mut done = false;
         for _ in 0..50 {
             now += Duration::from_millis(30);
-            if tx.advance(now) {
+            if tx.advance(now, 1.0) {
                 done = true;
                 break;
             }

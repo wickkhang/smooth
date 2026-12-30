@@ -245,7 +245,6 @@ pub struct Overlay {
     style: GlassStyle,
     wall: Option<Layer>,
     lens: Lens,
-    lens_at: Option<f32>,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
     thumbs_for: Vec<(isize, Rect)>,
@@ -326,11 +325,12 @@ impl Overlay {
         desk.Children()?.InsertAtTop(&touch.visual)?;
         desk.Children()?.InsertAtTop(&bars)?;
         desk.Children()?.InsertAtTop(&panels)?;
-        let style = GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), edge.inward(-1.0))?;
+        let style = GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), edge.inward(-1.0), st.cfg.custom.liquid_glass)?;
         // custom: show_desktop
         let desktop = Glass::new(gfx, (m.w as f32, m.h as f32))?;
         desktop.style(&style, &st.pal)?;
-        let _ = desktop.narrow_shadow(scale, Self::shadow(st).0, 8.0);
+        let sh = Self::shadow(st);
+        let _ = desktop.narrow_shadow(scale, sh.0, 8.0 * sh.1);
         let desktop_hover = Frame::new(gfx, (m.w as f32, m.h as f32), 0.0, st.pal.glow)?;
         let desktop_bar = Frame::new(gfx, (m.w as f32, m.h as f32), 0.0, st.pal.faint)?;
         desktop.content.Children()?.InsertAtTop(&desktop_hover.visual)?;
@@ -361,7 +361,6 @@ impl Overlay {
             style,
             wall: None,
             lens: Lens::new(gfx)?,
-            lens_at: None,
             thumbs: Thumbs::new(show),
             thumbs_at: None,
             thumbs_for: vec![],
@@ -471,7 +470,7 @@ impl Overlay {
             }
             None => Backdrop::Live,
         };
-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), self.edge.inward(-1.0))?;
+        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), self.edge.inward(-1.0), st.cfg.custom.liquid_glass)?;
         self.feel(st)?;
         let mut done = Ok(());
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
@@ -495,8 +494,9 @@ impl Overlay {
         }
         // custom: show_desktop
         let _ = self.desktop.style(&self.style, &st.pal);
-        let _ = self.desktop.narrow_shadow(self.scale, Self::shadow(st).0, 8.0);
-        let _ = self.desktop_hover.color(&self.gfx, st.pal.glow);
+        let sh = Self::shadow(st);
+        let _ = self.desktop.narrow_shadow(self.scale, sh.0, 8.0 * sh.1);
+        let _ = self.desktop_hover.color(&self.gfx, st.pal.edge.unwrap_or(st.pal.glow));
         let _ = self.desktop_bar.color(&self.gfx, if self.desktop_hot { st.pal.text } else { st.pal.faint });
         done.and(self.touch.tint(Self::glow(st)))
     }
@@ -593,6 +593,8 @@ impl Overlay {
                 let flat = matches!(s.what, What::Island(_)) && self.edge.turn((s.rect.w, s.rect.h)).1 <= views::bar::PILL_H && held != Some(*i);
                 s.glass.bare(whole && flat, time)?;
             }
+            // custom: show_desktop — blend into continuous backing strip when `bar.backing` is active.
+            self.desktop.bare(whole, time)?;
         }
         Ok(())
     }
@@ -726,13 +728,13 @@ impl Overlay {
                         let painted = s.update(&cx, &what, *r, dirty, spring);
                         if is_status_quick_open {
                             let now = Instant::now();
-                            let tx = QuickTransition::new(prev_rect, *r, views::radius(st, &What::Island(Island::Status), (prev_rect.w, prev_rect.h)), views::radius(st, &what, (r.w, r.h)), st.cfg.bar.edge, false, motion.reduced, now);
+                            let tx = QuickTransition::new(prev_rect, *r, views::radius(st, &What::Island(Island::Status), (prev_rect.w, prev_rect.h)), views::radius(st, &what, (r.w, r.h)), st.cfg.bar.edge, false, motion, now);
                             let (ax, ay) = tx.anchor_uv();
                             let _ = s.glass.set_anchor(ax, ay);
                             self.quick_tx = Some(tx);
                         } else if is_status_quick_close {
                             if let Some(tx) = self.quick_tx.as_mut().filter(|t| !t.floating) {
-                                tx.set_open(false, motion.reduced, Instant::now());
+                                tx.set_open(false, motion, Instant::now());
                             }
                         }
                         if opens || held {
@@ -850,9 +852,10 @@ impl Overlay {
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
                     if idx == 0 && matches!(p.what, What::Quick(_)) && st.cfg.custom.quick_container_anim {
                         if let Some(tx) = self.quick_tx.as_mut().filter(|t| t.floating) {
-                            tx.update_rects(p.from, r, views::radius(st, &p.what, (r.w, r.h)));
+                            let anchor_r = views::radius(st, &What::Island(Island::Status), (p.from.w, p.from.h));
+                            tx.update_rects(p.from, r, anchor_r, views::radius(st, &p.what, (r.w, r.h)));
                             if !tx.open {
-                                tx.set_open(true, motion.reduced, Instant::now());
+                                tx.set_open(true, motion, Instant::now());
                             }
                             note(s.update(&cx, &p.what, r, dirty, None));
                         } else {
@@ -887,9 +890,9 @@ impl Overlay {
                     }
                     if idx == 0 && matches!(p.what, What::Quick(_)) && st.cfg.custom.quick_container_anim {
                         let now = Instant::now();
-                        let anchor_r = (views::bar::H / 2.0).min(p.from.h / 2.0).max(12.0);
+                        let anchor_r = views::radius(st, &What::Island(Island::Status), (p.from.w, p.from.h));
                         let panel_r = views::radius(st, &p.what, (r.w, r.h));
-                        let mut tx = QuickTransition::new(p.from, r, anchor_r, panel_r, st.cfg.bar.edge, true, motion.reduced, now);
+                        let mut tx = QuickTransition::new(p.from, r, anchor_r, panel_r, st.cfg.bar.edge, true, motion, now);
                         let uv = tx.anchor_uv();
                         let make = || -> Result<Surface> {
                             let mut s = Surface::new(&cx, &self.style, size, &p.what, r, uv)?;
@@ -949,14 +952,14 @@ impl Overlay {
                         let now = Instant::now();
                         if let Some(tx) = self.quick_tx.as_mut().filter(|t| t.floating) {
                             if tx.open {
-                                tx.set_open(false, false, now);
+                                tx.set_open(false, motion, now);
                             }
                         } else {
                             let anchor_rect = self.bar.iter().find(|b| b.0 == Island::Status).map(|b| b.1.rect).unwrap_or(s.rect);
-                            let anchor_r = (views::bar::H / 2.0).min(anchor_rect.h / 2.0).max(12.0);
+                            let anchor_r = views::radius(st, &What::Island(Island::Status), (anchor_rect.w, anchor_rect.h));
                             let panel_r = views::radius(st, &s.what, (s.rect.w, s.rect.h));
-                            let mut tx = QuickTransition::new(anchor_rect, s.rect, anchor_r, panel_r, st.cfg.bar.edge, true, true, now);
-                            tx.set_open(false, false, now);
+                            let mut tx = QuickTransition::new(anchor_rect, s.rect, anchor_r, panel_r, st.cfg.bar.edge, true, Motion { reduced: true, ..motion }, now);
+                            tx.set_open(false, motion, now);
                             self.quick_tx = Some(tx);
                         }
                     } else {
@@ -1187,7 +1190,8 @@ impl Overlay {
             let e = px(self.to_the_edge(st, Island::ShowDesktop, r), k);
             v.push((e.x as i32, e.y as i32, e.right() as i32, e.bottom() as i32, 0));
             let p = px(r, k);
-            v.push((p.x as i32, p.y as i32, p.right() as i32, p.bottom() as i32, (r.w / 2.0 * k) as i32));
+            let rad = (views::radius(st, &What::Island(Island::ShowDesktop), (r.w, r.h)) * k) as i32;
+            v.push((p.x as i32, p.y as i32, p.right() as i32, p.bottom() as i32, rad));
         }
         if v != self.region {
             let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
@@ -1338,7 +1342,8 @@ impl Overlay {
             return None;
         };
         let bottom = st.cfg.bar.edge == Edge::Bottom;
-        let line = if bottom { self.ctx.h - margin - views::bar::PILL_H / 2.0 } else { margin + views::bar::PILL_H / 2.0 };
+        let sink = if self.whole(st) { layout::sink(st) } else { 0.0 };
+        let line = if bottom { self.ctx.h - margin + sink - views::bar::PILL_H / 2.0 } else { margin - sink + views::bar::PILL_H / 2.0 };
         Some(rect(last.right() + gap, line - views::bar::H / 2.0, w, views::bar::H))
     }
     // custom: show_desktop
@@ -1365,12 +1370,13 @@ impl Overlay {
         let _ = self.desktop.set_anchor(edge.0, edge.1);
         let was = self.desktop_at.replace(r);
         let spring = if jump || was.is_none() { None } else { motion.panel() };
-        let _ = self.desktop.move_to(Shape { rect: px(r, k), radius: (r.w / 2.0) * k }, spring);
+        let rad = views::radius(st, &What::Island(Island::ShowDesktop), (r.w, r.h)) * k;
+        let _ = self.desktop.move_to(Shape { rect: px(r, k), radius: rad }, spring);
         let (bw, bh) = (3.0, 16.0);
         let bar_r = rect(r.cx() - bw / 2.0, r.cy() - bh / 2.0, bw, bh);
         let _ = self.desktop_bar.go(px(bar_r, k), (bw / 2.0) * k, spring, Duration::ZERO);
         if self.desktop_hot {
-            let _ = self.desktop_hover.go(px(r, k), (r.w / 2.0) * k, spring, Duration::ZERO);
+            let _ = self.desktop_hover.go(px(r, k), rad, spring, Duration::ZERO);
         }
         if !self.desktop.visible() {
             let _ = self.desktop.show();
@@ -1386,7 +1392,8 @@ impl Overlay {
         let _ = self.desktop.lift(self.edge.inward(by), motion.follow());
         let _ = self.desktop_bar.color(&self.gfx, if on { st.pal.text } else { st.pal.faint });
         if let Some(r) = self.desktop_rect(st).filter(|_| on) {
-            let _ = self.desktop_hover.go(px(r, self.scale), (r.w / 2.0) * self.scale, None, motion.popover());
+            let rad = views::radius(st, &What::Island(Island::ShowDesktop), (r.w, r.h)) * self.scale;
+            let _ = self.desktop_hover.go(px(r, self.scale), rad, None, motion.popover());
         } else {
             let _ = self.desktop_hover.hide(motion.popover());
         }

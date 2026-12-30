@@ -48,7 +48,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     };
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { long(*ctx, *i) } }).collect();
     // Keep the user's position in the order even when all favourite apps are closed.
-    items.retain(|i| (i.kind != Island::Tray || i.w > 0.0) && (!st.cfg.custom.dynamic_island || i.kind != Island::Status));
+    // Hide upstream `Island::ShowDesktop` (custom `Slot::Desktop` replaces it) and `Island::Ai` (disabled).
+    items.retain(|i| (i.kind != Island::Tray || i.w > 0.0) && !matches!(i.kind, Island::ShowDesktop | Island::Ai) && (!st.cfg.custom.dynamic_island || i.kind != Island::Status));
     // A panel that grows out of the pill brings it back while it is open.
     if (st.pill_away(ctx.monitor) && grown.is_none_or(|g| g.0 != Island::Pill)) || tells_beside(st, ctx.monitor) {
         items.retain(|i| i.kind != Island::Pill);
@@ -450,21 +451,11 @@ mod tests {
         let sh = shared();
         let (mut ctx, mut st) = screen(1536.4, 864.0);
         let before = islands(&st, &sh, &mut ctx, None);
+        // Upstream `Island::ShowDesktop` is intentionally hidden because custom `Slot::Desktop` replaces it.
         st.cfg.bar.put(Island::ShowDesktop, Some(Zone::Right));
-        let mut after = islands(&st, &sh, &mut ctx, None);
-        let (i, r) = after.pop().unwrap();
-        assert_eq!((i, r.w, r.h), (Island::ShowDesktop, bar::H, bar::H));
-        assert!((ctx.w - MARGIN - 1.0..=ctx.w - MARGIN).contains(&r.right()));
-        assert_eq!(after, before, "the others do not make room for it");
-        // It gives way to a panel that needs its place.
-        for (w, stays) in [(300.0, true), (1500.0, false)] {
-            let v = islands(&st, &sh, &mut ctx, Some((Island::Pill, (w, 500.0))));
-            assert_eq!(v.iter().any(|(i, _)| *i == Island::ShowDesktop), stays);
-        }
-        // Without room to stand apart it follows the others.
-        let w = before.last().unwrap().1.right() - before[0].1.x + 2.0 * MARGIN + GAP + bar::H;
-        let v = islands(&st, &sh, &mut screen(w, 864.0).0, None);
-        assert_eq!(v[v.len() - 2].1.right() + GAP, v[v.len() - 1].1.x);
+        let after = islands(&st, &sh, &mut ctx, None);
+        assert_eq!(after, before);
+        assert!(!after.iter().any(|(i, _)| *i == Island::ShowDesktop));
     }
     /// Start and the apps on the left, what tells something on the right, the pill in between.
     fn spread(st: &mut State) {
@@ -511,9 +502,10 @@ mod tests {
         let sh = shared();
         let (mut ctx, mut st) = screen(1000.0, 900.0);
         spread(&mut st);
+        st.cfg.bar.right.push(Island::Desktops);
         let v = islands(&st, &sh, &mut ctx, None);
         let on = |i| v.iter().any(|x| x.0 == i);
-        assert!(on(Island::ShowDesktop) && !on(Island::Cpu), "{v:?}");
+        assert!(on(Island::Desktops) && !on(Island::Cpu), "{v:?}");
     }
     #[test]
     fn an_open_panel_stays_where_it_is_when_its_row_grows() {
@@ -553,7 +545,7 @@ mod tests {
     #[test]
     fn an_open_widget_survives_a_tighter_bar() {
         let sh = shared();
-        for i in [Island::Cpu, Island::Ai, Island::Wallpaper] {
+        for i in [Island::Cpu, Island::Disk, Island::Wallpaper] {
             let (mut ctx, mut st) = screen(1920.0, 1080.0);
             st.cfg.bar.order = vec![Island::Apps, Island::Pill, i, Island::Status];
             let row = islands(&st, &sh, &mut ctx, None);

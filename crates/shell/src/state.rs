@@ -149,8 +149,8 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 15] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::Custom, Page::About];
+    pub const ALL: [Page; 14] =
+        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Feeds, Page::Privacy, Page::Custom, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1265,7 +1265,7 @@ impl State {
     /// The islands of a screen, from left to right.
     pub fn islands_on(&self, monitor: isize) -> impl Iterator<Item = Island> + '_ {
         let key = self.key(monitor);
-        self.cfg.bar.islands().filter(move |i| self.cfg.bar.is_on(*i, key))
+        self.cfg.bar.islands().filter(move |i| !matches!(*i, Island::ShowDesktop | Island::Ai) && self.cfg.bar.is_on(*i, key))
     }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
@@ -1353,7 +1353,9 @@ impl State {
         self.track.as_ref().filter(|t| self.heard(t))
     }
     fn heard(&self, t: &os::media::Track) -> bool {
-        self.cfg.pill.music && !self.cfg.pill.quiet.contains(&t.app)
+        self.cfg.pill.music
+            && !self.cfg.pill.quiet.contains(&t.app)
+            && (!self.cfg.custom.music_apps_only || smooth_core::lyrics::is_music_app(&t.app))
     }
     /// The number of the line that is being sung.
     pub fn line(&self) -> Option<usize> {
@@ -1363,10 +1365,9 @@ impl State {
     pub fn tells(&self, monitor: isize) -> bool {
         self.told_on.is_none_or(|m| m == monitor)
     }
-    /// The corner of that screen that has a card for the newest notification now.
-    pub fn card(&self, monitor: isize) -> Option<Corner> {
-        let there = self.tells(monitor) && self.toast.as_ref().is_some_and(|t| t.until > Instant::now());
-        Some(self.cfg.alerts.card).filter(|c| there && *c != Corner::Off)
+    /// Corner notification cards (`Slot::Note`) are disabled; notifications always appear in the pill.
+    pub fn card(&self, _monitor: isize) -> Option<Corner> {
+        None
     }
     /// What the pill of that screen shows.
     pub fn pill(&self, monitor: isize) -> Pill {
@@ -1407,16 +1408,15 @@ impl State {
     /// What it shows when nothing has just happened. That can last for hours.
     pub fn pill_rest(&self) -> Pill {
         let now = Instant::now();
-        let music_ok = |t: &os::media::Track| !self.cfg.custom.music_apps_only || smooth_core::lyrics::is_music_app(&t.app);
         if self.timer.is_some() {
             Pill::Timer
-        } else if self.music().is_some_and(|t| music_ok(t) && (t.playing || self.keys.is_some_and(|k| k.hold))) {
+        } else if self.music().is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
             Pill::Media
         } else if let Some((start, title)) = self.next_event() {
             Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.music().is_some_and(music_ok) && self.media_paused_until.is_none_or(|u| u > now) && self.gives_way().is_none_or(|t| t > now) {
+        } else if self.music().is_some() && self.media_paused_until.is_none_or(|u| u > now) && self.gives_way().is_none_or(|t| t > now) {
             Pill::Media
         } else {
             Pill::Idle
@@ -1679,10 +1679,10 @@ pub mod tests {
         st.cfg.bar.on_screen("tv", |s| (s.hide, s.without) = (Some(Hide::Always), vec![Island::Status]));
         st.only = Some("tv".into());
         assert_eq!((st.hide_on(1), st.hide_on(2), st.only().map(|d| d.monitor)), (Hide::Never, Hide::Always, Some(2)));
-        assert_eq!((st.islands_on(1).count(), st.islands_on(2).count()), (7, 6));
+        assert_eq!((st.islands_on(1).count(), st.islands_on(2).count()), (6, 5));
         // Alone, a screen without a clock would be the only one there is.
         st.displays.remove(0);
-        assert_eq!((st.hide_on(2), st.islands_on(2).count(), st.only()), (Hide::Never, 7, None));
+        assert_eq!((st.hide_on(2), st.islands_on(2).count(), st.only()), (Hide::Never, 6, None));
     }
     #[test]
     fn the_calendar_turns_by_what_it_shows() {
@@ -1740,9 +1740,10 @@ pub mod tests {
         st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(60), to: To::Sender });
         assert!(st.pill(1) == Pill::Toast && st.card(1).is_none());
         st.cfg.alerts.card = Corner::TopRight;
-        assert!(st.pill(1) == Pill::Idle && st.card(1) == Some(Corner::TopRight));
+        // Corner notification cards are disabled in this fork (`card()` always returns `None`).
+        assert!(st.card(1).is_none());
         st.told_on = Some(2);
-        assert_eq!([st.card(1), st.card(2)], [None, Some(Corner::TopRight)]);
+        assert_eq!([st.card(1), st.card(2)], [None, None]);
     }
     pub fn track(app: &str, playing: bool) -> os::media::Track {
         let (title, artist) = ("Northern Lights".into(), "The Quiet Hours".into());
@@ -1767,6 +1768,7 @@ pub mod tests {
         use smooth_core::config::Edge;
         let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
+        st.cfg.custom.music_apps_only = false;
         st.track = Some(track("player", true));
         let soon = Some(Instant::now() + Duration::from_secs(60));
         st.volume_until = soon;
@@ -1807,6 +1809,7 @@ pub mod tests {
     #[test]
     fn a_new_song_is_shown_for_a_moment_if_that_is_wanted() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.custom.music_apps_only = false;
         let song = |title: &str, playing| os::media::Track { title: title.into(), ..track("a", playing) };
         let (a, b) = (song("One", true), song("Two", true));
         assert!(st.song_news(Some(&a)).is_none(), "it was already playing when Smooth began");
@@ -1826,6 +1829,7 @@ pub mod tests {
     #[test]
     fn music_that_is_left_out_is_not_in_the_pill() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.custom.music_apps_only = false;
         st.track = Some(track("video", true));
         assert_eq!(st.pill(0), Pill::Media);
         st.cfg.pill.quiet = vec!["video".into()];
@@ -1838,6 +1842,7 @@ pub mod tests {
     #[test]
     fn music_paused_in_the_pill_stays_there() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.custom.music_apps_only = false;
         st.track = Some(track("player", false));
         st.events = vec![Event { title: "Dentist".into(), place: String::new(), start: st.now + 600, end: st.now + 1200, all_day: false, link: None }];
         assert!(matches!(st.pill(0), Pill::Next(..)));
@@ -1849,6 +1854,7 @@ pub mod tests {
     #[test]
     fn silent_music_gives_way_to_what_was_chosen() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.custom.music_apps_only = false;
         st.track = Some(track("player", false));
         let ago = |s| Instant::now().checked_sub(Duration::from_secs(s));
         st.silent = ago(400);
