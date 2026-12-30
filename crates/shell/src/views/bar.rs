@@ -74,7 +74,8 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
             Island::Pill => pill_height(st, ctx.monitor),
             _ => H,
         };
-        Flow { ui, sh, c: st.pal, x: 0.0, h, down }
+        let c = ui.as_ref().map_or(st.pal, |u| u.c);
+        Flow { ui, sh, c, x: 0.0, h, down }
     }
     fn size(&self) -> (f32, f32) {
         if self.down {
@@ -156,6 +157,10 @@ pub fn pill_height(st: &State, monitor: isize) -> f32 {
 }
 pub fn draw(ui: &mut Ui, i: Island) {
     let (st, ctx) = (ui.st, ui.ctx);
+    let saved_c = ui.c;
+    if i == Island::Pill {
+        ui.c = st.pill_palette(ctx.monitor);
+    }
     let (sh, upright) = (ui.p.shared(), st.cfg.bar.edge.upright());
     if !(i == Island::Pill && (ctx.alone || st.cfg.custom.dynamic_island)) {
         if let Some(whole) = whole(st, i, ctx.monitor) {
@@ -185,6 +190,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         }
     }
     island(&mut Flow::new(Some(ui), sh, st, ctx, i), st, ctx, i);
+    ui.c = saved_c;
 }
 
 /// The meters, which need no new picture while what they say stays the same.
@@ -1326,7 +1332,8 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                     let a = ui.p.area();
                     let line = rect(a.h / 2.0, a.h - 4.5, a.w - a.h, 2.0);
                     ui.p.fill(line, 1.0, c.track);
-                    ui.p.fill(ui.fixed(rect(line.x, line.y, (line.w * (t.now() / t.duration) as f32).max(2.0), line.h), line), 1.0, music_color(st));
+                    let col = crate::adaptive_pill::adaptive_music_color(music_color(st), st.pill_fg_light(ctx.monitor));
+                    ui.p.fill(ui.fixed(rect(line.x, line.y, (line.w * (t.now() / t.duration) as f32).max(2.0), line.h), line), 1.0, col);
                 });
             }
             f.gap(8.0);
@@ -1382,7 +1389,8 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 let tf = st.eq_morph.text_frame();
                 let meta_w = (f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0).clamp(60.0, 210.0);
                 let content_w = st.eq_morph.content_w(meta_w);
-                let accent = music_color(st);
+                let fg_light = st.pill_fg_light(ctx.monitor);
+                let accent = crate::adaptive_pill::adaptive_music_color(music_color(st), fg_light);
                 f.add(content_w, |ui, r| {
                     let (bars, eq_left_x) = crate::eq_morph::bar_layout(w, content_w, r.h, &st.levels);
                     let clip_w = (eq_left_x - crate::eq_morph::TEXT_EQ_GUARD_PX - r.x).max(0.0);
@@ -1390,7 +1398,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                         crate::eq_morph::MediaPillMode::LyricsSync => {
                             if clip_w > 1.0 {
                                 ui.p.clip(rect(r.x, 0.0, clip_w, r.h));
-                                draw_lyric(ui, rect(r.x, r.y, LYRIC_WIDTH.min(clip_w), r.h), &st.lyric, accent, c);
+                                draw_lyric(ui, rect(r.x, r.y, LYRIC_WIDTH.min(clip_w), r.h), &st.lyric, accent, c, fg_light);
                                 ui.p.unclip();
                             }
                         }
@@ -1772,11 +1780,15 @@ fn brief(f: &mut Flow, st: &State, what: Pill) {
                 f.add(2.0, |ui, r| {
                     let r = r.center(26.0, 2.0);
                     ui.p.fill(r, 1.0, c.track);
-                    ui.p.fill(ui.fixed(rect(r.x, r.y, (r.w * (t.now() / t.duration) as f32).max(2.0), r.h), r), 1.0, music_color(st));
+                    let col = crate::adaptive_pill::adaptive_music_color(music_color(st), st.pill_fg_light(ui.ctx.monitor));
+                    ui.p.fill(ui.fixed(rect(r.x, r.y, (r.w * (t.now() / t.duration) as f32).max(2.0), r.h), r), 1.0, col);
                 });
             }
             f.gap(6.0);
-            f.add(18.0, |ui, r| ui.out.wave = Some((r.center(26.0, 18.0), music_color(st))));
+            f.add(18.0, |ui, r| {
+                let wave_col = crate::adaptive_pill::adaptive_music_color(music_color(st), st.pill_fg_light(ui.ctx.monitor));
+                ui.out.wave = Some((r.center(26.0, 18.0), wave_col));
+            });
             f.gap(9.0);
         }
         Pill::Timer => {
@@ -1999,7 +2011,7 @@ fn draw_cover_resolve(ui: &mut Ui, r: Rect, radius: f32, tx: &crate::track_tx::T
 }
 
 // custom: spotify_lyrics
-fn draw_lyric(ui: &mut Ui, r: Rect, lyric: &LyricView, accent: Color, c: Palette) {
+fn draw_lyric(ui: &mut Ui, r: Rect, lyric: &LyricView, accent: Color, c: Palette, fg_light: f32) {
     let now = std::time::Instant::now();
     let t = lyric.changed_at.map_or(1.0, |at| (at.elapsed().as_secs_f32() * 1000.0 / LYRIC_TRANSITION_MS).clamp(0.0, 1.0));
     let ease = 1.0 - (1.0 - t).powi(3);
@@ -2106,14 +2118,15 @@ fn draw_lyric(ui: &mut Ui, r: Rect, lyric: &LyricView, accent: Color, c: Palette
                     let sc = anim.map_or(1.0, |a| a.scale.value(now));
                     let vis_w = ui.p.measure(w.text.trim_end(), LYRIC_SIZE, LYRIC_WEIGHT).max(1.0);
                     let wr = rect(wx, y, vis_w, r.h);
-                    ui.p.text_glow(&w.text, wr, LYRIC_SIZE, LYRIC_WEIGHT, glow_col, LYRIC_GLOW_OUTER_R, LYRIC_GLOW_OUTER_ALPHA * dur_weight * outer_env * alpha, lift, sc);
-                    ui.p.text_glow(&w.text, wr, LYRIC_SIZE, LYRIC_WEIGHT, glow_col, LYRIC_GLOW_INNER_R, LYRIC_GLOW_INNER_ALPHA * dur_weight * inner_env * alpha, lift, sc);
+                    let glow_scale = if fg_light < 0.5 { 0.20 + 1.60 * fg_light } else { 1.0 };
+                    ui.p.text_glow(&w.text, wr, LYRIC_SIZE, LYRIC_WEIGHT, glow_col, LYRIC_GLOW_OUTER_R, LYRIC_GLOW_OUTER_ALPHA * dur_weight * outer_env * alpha * glow_scale, lift, sc);
+                    ui.p.text_glow(&w.text, wr, LYRIC_SIZE, LYRIC_WEIGHT, glow_col, LYRIC_GLOW_INNER_R, LYRIC_GLOW_INNER_ALPHA * dur_weight * inner_env * alpha * glow_scale, lift, sc);
                 }
             }
 
             // Layers 1 & 2: Per-word spring lift/scale + single-pass soft-edge linear gradient wipe.
             let lit_style = Ui::style(LYRIC_SIZE, LYRIC_WEIGHT, c.text.alpha(if blur < 0.15 { alpha } else { 1.0 }), Align::Left);
-            let unlit_base = if c.edge.is_some() { 1.0 } else if c.dark { LYRIC_UNLIT_ALPHA } else { LYRIC_UNLIT_ALPHA.max(c.faint.a) };
+            let unlit_base = if c.edge.is_some() { 1.0 } else { 0.52 + (LYRIC_UNLIT_ALPHA - 0.52) * fg_light.clamp(0.0, 1.0) };
             let dim_col = c.text.alpha(unlit_base * if blur < 0.15 { alpha } else { 1.0 });
             ui.p.with_blur(lr, blur, alpha, line_scale, |p| {
                 for (i, w) in lyric.words.iter().enumerate() {

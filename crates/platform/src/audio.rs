@@ -448,7 +448,12 @@ pub fn pool_5(bins: &[f32; EQ_BINS]) -> [f32; BANDS] {
     })
 }
 // custom: spotify_eq
+const SPOTIFY_RETRY_IDLE_MS: u64 = 1200;
+const SPOTIFY_RECHECK_TICKS: u32 = 50;
+const SPOTIFY_SILENT_RECHECK_TICKS: u32 = 34;
+const SPOTIFY_ACTIVATE_TIMEOUT_MS: u64 = 2500;
 static SPOTIFY_ONLY: AtomicBool = AtomicBool::new(true);
+static SPOTIFY_POKE: AtomicU32 = AtomicU32::new(0);
 
 // custom: spotify_eq
 pub fn set_spotify_only(on: bool) {
@@ -456,19 +461,243 @@ pub fn set_spotify_only(on: bool) {
 }
 
 // custom: spotify_eq
-fn find_spotify_root_pid() -> Option<u32> {
+pub fn poke_spotify_eq() {
+    SPOTIFY_POKE.fetch_add(1, Relaxed);
+}
+
+// custom: spotify_eq
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcInfo {
+    pid: u32,
+    ppid: u32,
+    exe_name: String,
+    matches: bool,
+}
+
+// custom: spotify_eq
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionInfo {
+    pid: u32,
+    active: bool,
+    matches: bool,
+}
+
+// custom: spotify_eq
+fn is_spotify_exe(path: &str) -> bool {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("spotify.exe"))
+}
+
+// custom: spotify_eq
+fn compact_alnum(s: &str) -> String {
+    s.bytes().filter(|b| b.is_ascii_alphanumeric()).map(|b| b.to_ascii_lowercase() as char).collect()
+}
+
+// custom: spotify_eq
+/// Whether an audio session / process path belongs to the Windows GSMTC media player `app` (`SourceAppUserModelId`).
+fn matches_media_app(app: &str, exe_path: &str) -> bool {
+    let app_trim = app.trim();
+    if app_trim.is_empty() {
+        return false;
+    }
+    let app_low = app_trim.to_ascii_lowercase();
+    let exe_low = exe_path.to_ascii_lowercase();
+    let exe_p = std::path::Path::new(&exe_low);
+    let exe_name = exe_p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let exe_stem = exe_p.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+    if exe_name.is_empty() || exe_stem.is_empty() {
+        return false;
+    }
+
+    // 1. Direct exe / stem / KnownFolder path match (e.g. "Spotify.exe", "{...}\VideoLAN\VLC\vlc.exe").
+    let app_file = app_low.rsplit(['\\', '/']).next().unwrap_or(&app_low);
+    if app_file == exe_name || app_file == exe_stem || app_file.strip_suffix(".exe") == Some(exe_stem) {
+        return true;
+    }
+
+    // 2. UWP / Microsoft Store AUMID: "PackageName_Publisher!AppId".
+    if let Some((pkg_family, app_id)) = app_low.split_once('!') {
+        let pkg_name = pkg_family.split('_').next().unwrap_or(pkg_family);
+        if pkg_name.len() >= 4 && exe_low.contains(pkg_name) {
+            return true;
+        }
+        if app_id.len() >= 3 && app_id != "app" {
+            if app_id == exe_stem || app_id.strip_suffix(".exe") == Some(exe_stem) {
+                return true;
+            }
+            let c_id = compact_alnum(app_id);
+            let c_stem = compact_alnum(exe_stem);
+            if c_stem.len() >= 4 && c_id == c_stem {
+                return true;
+            }
+        }
+        if exe_stem.len() >= 4 && pkg_name.split('.').any(|seg| seg == exe_stem || seg.starts_with(exe_stem)) {
+            return true;
+        }
+    }
+
+    // 3. Token & prefix matches for Chromium browsers / PWAs / desktop players (Chrome._crx_..., MSEdge, OperaGX...).
+    let mut tokens = app_low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty());
+    let first_tok = tokens.clone().next().unwrap_or("");
+    if exe_stem.len() >= 3 && tokens.any(|t| t == exe_stem) {
+        return true;
+    }
+    const ALIASES: &[(&str, &str)] = &[
+        ("chrome", "chrome"),
+        ("msedge", "msedge"),
+        ("brave", "brave"),
+        ("opera", "opera"),
+        ("vivaldi", "vivaldi"),
+        ("firefox", "firefox"),
+        ("mozilla", "firefox"),
+        ("spotify", "spotify"),
+        ("tidal", "tidal"),
+        ("vlc", "vlc"),
+        ("foobar2000", "foobar2000"),
+        ("musicbee", "musicbee"),
+        ("aimp", "aimp"),
+        ("itunes", "itunes"),
+        ("applemusic", "applemusic"),
+        ("cider", "cider"),
+        ("arc", "arc"),
+        ("zen", "zen"),
+    ];
+    for &(prefix, stem) in ALIASES {
+        if exe_stem == stem && (app_low.starts_with(prefix) || first_tok.starts_with(prefix)) {
+            return true;
+        }
+    }
+    // Generic browser.exe (e.g. CocCoc, Yandex) disambiguated by folder path.
+    if exe_stem == "browser" {
+        if (app_low.contains("coccoc") && exe_low.contains("coccoc")) || (app_low.contains("yandex") && exe_low.contains("yandex")) {
+            return true;
+        }
+    }
+
+    // 4. Compact alphanumeric match for multi-word / reverse-DNS player IDs (e.g. "com.github.th-ch.youtube-music" <-> "YouTube Music.exe").
+    let c_app = compact_alnum(&app_low);
+    let c_stem = compact_alnum(exe_stem);
+    if c_stem.len() >= 4 && c_app == c_stem {
+        return true;
+    }
+    if c_stem.len() >= 6 && !matches!(c_stem.as_str(), "browser" | "client" | "launcher" | "helper" | "player" | "service" | "update") && c_app.contains(&c_stem) {
+        return true;
+    }
+
+    // 5. Firefox / Gecko 16-hex-char AUMID (hash of install path in GSMTC).
+    if app_trim.len() == 16 && app_trim.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return matches!(exe_stem, "firefox" | "zen" | "floorp" | "waterfox" | "librewolf");
+    }
+
+    false
+}
+
+// custom: spotify_eq
+fn matches_target_exe(app: &str, spotify_only: bool, exe_path: &str) -> bool {
+    if spotify_only {
+        is_spotify_exe(exe_path)
+    } else {
+        matches_media_app(app, exe_path)
+    }
+}
+
+// custom: spotify_eq
+fn climb_same_exe_root(start_pid: u32, procs: &[ProcInfo]) -> u32 {
+    let Some(start) = procs.iter().find(|p| p.pid == start_pid && p.matches) else {
+        return start_pid;
+    };
+    let exe = start.exe_name.as_str();
+    let mut cur = start_pid;
+    let mut visited = [0u32; 16];
+    let mut count = 0usize;
+    while count < visited.len() {
+        visited[count] = cur;
+        count += 1;
+        let Some(p) = procs.iter().find(|p| p.pid == cur && p.matches && p.exe_name == exe) else {
+            break;
+        };
+        if p.ppid == 0 || visited[..count].contains(&p.ppid) {
+            break;
+        }
+        if procs.iter().any(|parent| parent.pid == p.ppid && parent.matches && parent.exe_name == exe) {
+            cur = p.ppid;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+// custom: spotify_eq
+fn select_target_pid(sessions: &[SessionInfo], procs: &[ProcInfo]) -> Option<u32> {
+    if let Some(s) = sessions.iter().find(|s| s.matches && s.active) {
+        return Some(climb_same_exe_root(s.pid, procs));
+    }
+    if let Some(s) = sessions.iter().find(|s| s.matches) {
+        return Some(climb_same_exe_root(s.pid, procs));
+    }
+    let matched = || procs.iter().filter(|p| p.matches);
+    matched()
+        .filter(|p| !matched().any(|parent| parent.pid == p.ppid && parent.exe_name == p.exe_name))
+        .min_by_key(|p| p.pid)
+        .or_else(|| matched().min_by_key(|p| p.pid))
+        .map(|p| p.pid)
+}
+
+// custom: spotify_eq
+fn query_matching_sessions(app: &str, spotify_only: bool) -> Vec<SessionInfo> {
+    let Ok(e) = enumerator() else { return vec![] };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(all) = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+        let count = all.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(d) = all.Item(i) else { continue };
+            let Ok(m) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(l) = m.GetSessionEnumerator() else { continue };
+            let n = l.GetCount().unwrap_or(0);
+            for j in 0..n {
+                let Ok(raw) = l.GetSession(j) else { continue };
+                let Ok(c) = raw.cast::<IAudioSessionControl2>() else { continue };
+                let Ok(state) = c.GetState() else { continue };
+                if state == AudioSessionStateExpired || c.IsSystemSoundsSession().0 == 0 {
+                    continue;
+                }
+                let Ok(pid) = c.GetProcessId() else { continue };
+                if pid == 0 {
+                    continue;
+                }
+                if process_path(pid).is_some_and(|p| matches_target_exe(app, spotify_only, &p)) {
+                    out.push(SessionInfo { pid, active: state == AudioSessionStateActive, matches: true });
+                }
+            }
+        }
+    }
+    out
+}
+
+// custom: spotify_eq
+fn query_matching_procs(app: &str, spotify_only: bool) -> Vec<ProcInfo> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut procs = Vec::new();
+    let check_browser_path = !spotify_only && (app.to_ascii_lowercase().contains("coccoc") || app.to_ascii_lowercase().contains("yandex"));
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return procs };
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut pids = Vec::new();
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case("Spotify.exe") {
-                    pids.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                let low = name.to_ascii_lowercase();
+                let mut matched = matches_target_exe(app, spotify_only, &low);
+                if !matched && check_browser_path && low == "browser.exe" {
+                    matched = process_path(entry.th32ProcessID).is_some_and(|p| matches_target_exe(app, false, &p));
+                }
+                if matched {
+                    procs.push(ProcInfo { pid: entry.th32ProcessID, ppid: entry.th32ParentProcessID, exe_name: low, matches: true });
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
@@ -476,12 +705,13 @@ fn find_spotify_root_pid() -> Option<u32> {
             }
         }
         let _ = CloseHandle(snap);
-        // Prefer root Spotify.exe whose parent is not another Spotify.exe so INCLUDE_TARGET_PROCESS_TREE covers all workers.
-        pids.iter()
-            .find(|(_, ppid)| !pids.iter().any(|(pid, _)| *pid == *ppid))
-            .or_else(|| pids.first())
-            .map(|(pid, _)| *pid)
     }
+    procs
+}
+
+// custom: spotify_eq
+fn find_target_pid(app: &str, spotify_only: bool) -> Option<u32> {
+    select_target_pid(&query_matching_sessions(app, spotify_only), &query_matching_procs(app, spotify_only))
 }
 
 // custom: spotify_eq
@@ -508,9 +738,9 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivateHandler_Impl {
 // custom: spotify_eq
 fn activate_process_loopback(pid: u32) -> Result<IAudioClient> {
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-    use windows::Win32::System::Variant::VT_BLOB;
+    use windows::Win32::System::Variant::{VT_BLOB, VT_EMPTY};
     unsafe {
-        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        let mut params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -518,18 +748,37 @@ fn activate_process_loopback(pid: u32) -> Result<IAudioClient> {
                     ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
                 },
             },
-        };
+        });
         let mut prop = PROPVARIANT::default();
         (*prop.Anonymous.Anonymous).vt = VT_BLOB;
         (*prop.Anonymous.Anonymous).Anonymous.blob.cbSize = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
-        (*prop.Anonymous.Anonymous).Anonymous.blob.pBlobData = (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>();
+        (*prop.Anonymous.Anonymous).Anonymous.blob.pBlobData = (params.as_mut() as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>();
 
         let (tx, rx) = sync_channel(1);
         let handler: IActivateAudioInterfaceCompletionHandler = ActivateHandler(tx).into();
         let _op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&prop), &handler)?;
-        // Prevent PROPVARIANT Drop from freeing stack-allocated `params`.
-        std::mem::forget(prop);
-        rx.recv_timeout(Duration::from_secs(3)).map_err(|_| Error::from(windows::Win32::Foundation::E_FAIL))?
+        let res = rx
+            .recv_timeout(Duration::from_millis(SPOTIFY_ACTIVATE_TIMEOUT_MS))
+            .map_err(|_| Error::from(windows::Win32::Foundation::E_FAIL))?;
+        // Reset vt to VT_EMPTY before drop so PROPVARIANT does not CoTaskMemFree our Box buffer.
+        (*prop.Anonymous.Anonymous).vt = VT_EMPTY;
+        drop(prop);
+        drop(_op);
+        drop(params);
+        res
+    }
+}
+
+// custom: spotify_eq
+fn sleep_loopback_idle(me: u32, was_spotify_only: bool, last_poke: u32) {
+    let mut left = SPOTIFY_RETRY_IDLE_MS;
+    while left > 0 {
+        let step = left.min(100);
+        std::thread::sleep(Duration::from_millis(step));
+        left -= step;
+        if LISTENING.load(Relaxed) != me || SPOTIFY_ONLY.load(Relaxed) != was_spotify_only || SPOTIFY_POKE.load(Relaxed) != last_poke {
+            break;
+        }
     }
 }
 
@@ -541,24 +790,12 @@ pub fn listen(app: String, post: Post<[f32; EQ_BINS]>) {
     crate::util::thread("levels", move || {
         let mut flat = true;
         while LISTENING.load(Relaxed) == me {
-            // custom: spotify_eq
-            if SPOTIFY_ONLY.load(Relaxed) {
-                if let Some(pid) = find_spotify_root_pid() {
-                    if let Err(e) = capture_process(me, pid, &post, &mut flat) {
-                        eprintln!("[spotify_eq] process loopback failed ({e}); falling back to system loopback");
-                        let _ = capture(me, &app, &post, &mut flat, true);
-                    }
-                } else {
-                    if !flat {
-                        post([0.0; EQ_BINS]);
-                        flat = true;
-                    }
-                    std::thread::sleep(Duration::from_millis(800));
-                    continue;
-                }
-            } else {
-                // The output may change or vanish; start over with whatever is there.
-                let _ = capture(me, &app, &post, &mut flat, false);
+            // custom: spotify_eq — always isolate to the active media player's process tree (or strictly Spotify when enabled);
+            // never fall back to system-wide loopback so games and voice calls never bleed into the music equalizer.
+            let spotify_only = SPOTIFY_ONLY.load(Relaxed);
+            let poke = SPOTIFY_POKE.load(Relaxed);
+            if let Some(pid) = find_target_pid(&app, spotify_only) {
+                let _ = capture_process(me, &app, spotify_only, pid, &post, &mut flat);
             }
             if LISTENING.load(Relaxed) != me {
                 break;
@@ -567,7 +804,9 @@ pub fn listen(app: String, post: Post<[f32; EQ_BINS]>) {
                 post([0.0; EQ_BINS]);
                 flat = true;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            if SPOTIFY_ONLY.load(Relaxed) == spotify_only {
+                sleep_loopback_idle(me, spotify_only, poke);
+            }
         }
     });
 }
@@ -576,10 +815,11 @@ pub fn stop_listening() {
 }
 
 // custom: spotify_eq
-fn capture_process(me: u32, pid: u32, post: &Post<[f32; EQ_BINS]>, flat: &mut bool) -> Result<()> {
+fn capture_process(me: u32, app: &str, spotify_only: bool, pid: u32, post: &Post<[f32; EQ_BINS]>, flat: &mut bool) -> Result<()> {
     unsafe {
         let c = activate_process_loopback(pid)?;
         const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+        const LOOPBACK_FLAGS: u32 = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         let fmt = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
             nChannels: 2,
@@ -589,13 +829,15 @@ fn capture_process(me: u32, pid: u32, post: &Post<[f32; EQ_BINS]>, flat: &mut bo
             wBitsPerSample: 32,
             cbSize: 0,
         };
-        c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, &fmt, None)?;
+        c.Initialize(AUDCLNT_SHAREMODE_SHARED, LOOPBACK_FLAGS, 2_000_000, 0, &fmt, None)?;
         let cap: IAudioCaptureClient = c.GetService()?;
         c.Start()?;
         let mut ring = vec![0f32; N];
         let mut at = 0;
         let mut dance = Dance::default();
         let mut ticks = 0u32;
+        let mut silent_ticks = 0u32;
+        let mut last_poke = SPOTIFY_POKE.load(Relaxed);
         let mut last = std::time::Instant::now();
         while LISTENING.load(Relaxed) == me {
             std::thread::sleep(Duration::from_millis(AUDIO_CAPTURE_MS));
@@ -606,12 +848,20 @@ fn capture_process(me: u32, pid: u32, post: &Post<[f32; EQ_BINS]>, flat: &mut bo
             let dt_s = now.saturating_duration_since(last).as_secs_f32();
             last = now;
             ticks = ticks.wrapping_add(1);
-            if !SPOTIFY_ONLY.load(Relaxed) {
+            if SPOTIFY_ONLY.load(Relaxed) != spotify_only {
                 break;
             }
-            // Refresh Spotify PID every ~2.5s in case Spotify restarted or closed.
-            if ticks % 83 == 0 && find_spotify_root_pid() != Some(pid) {
-                break;
+            let poke = SPOTIFY_POKE.load(Relaxed);
+            let poked = poke != last_poke;
+            if poked {
+                last_poke = poke;
+            }
+            if poked || ticks % SPOTIFY_RECHECK_TICKS == 0 || silent_ticks >= SPOTIFY_SILENT_RECHECK_TICKS {
+                let target = find_target_pid(app, spotify_only);
+                silent_ticks = 0;
+                if target != Some(pid) {
+                    break;
+                }
             }
             let mut any = false;
             while cap.GetNextPacketSize()? > 0 {
@@ -626,6 +876,11 @@ fn capture_process(me: u32, pid: u32, post: &Post<[f32; EQ_BINS]>, flat: &mut bo
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
             }
+            if any {
+                silent_ticks = 0;
+            } else {
+                silent_ticks = silent_ticks.saturating_add(1);
+            }
             if let Some(levels) = dance.step(if any { bands_40(&ring, at, 48_000.0) } else { [SILENCE; EQ_BINS] }, dt_s) {
                 if LISTENING.load(Relaxed) == me {
                     *flat = levels == [0.0; EQ_BINS];
@@ -633,13 +888,17 @@ fn capture_process(me: u32, pid: u32, post: &Post<[f32; EQ_BINS]>, flat: &mut bo
                 }
             }
         }
-        post([0.0; EQ_BINS]);
+        if !*flat {
+            post([0.0; EQ_BINS]);
+            *flat = true;
+        }
         c.Stop()
     }
 }
 
 /// The output that `app` plays on. Many players hide behind a name that says nothing, and then it is the usual output,
 /// or the loudest one if the usual one is silent.
+#[allow(dead_code)]
 fn output_of(e: &IMMDeviceEnumerator, app: &str) -> Result<IMMDevice> {
     unsafe {
         let usual = e.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
@@ -657,10 +916,12 @@ fn output_of(e: &IMMDeviceEnumerator, app: &str) -> Result<IMMDevice> {
         Ok(best.1)
     }
 }
+#[allow(dead_code)]
 fn peak(d: &IMMDevice) -> f32 {
     unsafe { d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).and_then(|m| m.GetPeakValue()).unwrap_or(0.0) }
 }
 /// The player itself, then the usual output with any sound at all, then the loudest.
+#[allow(dead_code)]
 fn rank(app: &str, playing: &[Session], peak: f32, usual: bool) -> (bool, bool, f32) {
     let app = app.to_lowercase();
     let its = |s: &Session| {
@@ -672,13 +933,15 @@ fn rank(app: &str, playing: &[Session], peak: f32, usual: bool) -> (bool, bool, 
 
 /// All channels as one. Headphones that pretend to have eight get music on two of them. The silent ones do not count, or it would
 /// be four times too quiet to dance to.
+#[allow(dead_code)]
 fn together(frame: &[f32]) -> f32 {
     let (sum, loud) = frame.iter().filter(|s| **s != 0.0).fold((0.0, 0), |(sum, n), s| (sum + s, n + 1));
     sum / loud.max(frame.len().min(2)) as f32
 }
 
 const N: usize = 1024;
-fn capture(me: u32, app: &str, post: &Post<[f32; EQ_BINS]>, flat: &mut bool, fallback: bool) -> Result<()> {
+#[allow(dead_code)]
+fn capture(me: u32, app: &str, post: &Post<[f32; EQ_BINS]>, flat: &mut bool) -> Result<()> {
     unsafe {
         let e = enumerator()?;
         let d = output_of(&e, app)?;
@@ -711,7 +974,7 @@ fn capture(me: u32, app: &str, post: &Post<[f32; EQ_BINS]>, flat: &mut bool, fal
             last = now;
             ticks = ticks.wrapping_add(1);
             // custom: spotify_eq — switch immediately if user enables Spotify-only mode
-            if !fallback && SPOTIFY_ONLY.load(Relaxed) {
+            if SPOTIFY_ONLY.load(Relaxed) {
                 break;
             }
             // Reconnect cleanly if the selected output device changed.
@@ -934,5 +1197,61 @@ mod tests {
         assert!(rank(app, &[s("Spotify.exe", false)], 0.0, false) < rank(app, &game, 0.9, true));
         assert!(rank("308046B0AF4A39CB", &spotify, 0.9, false) < rank("308046B0AF4A39CB", &game, 0.1, true));
         assert!(rank("308046B0AF4A39CB", &spotify, 0.9, false) > rank("308046B0AF4A39CB", &[], 0.0, true));
+    }
+    #[test]
+    fn select_spotify_target_pid_prefers_active_session_tree_without_climbing_to_shared_parent() {
+        let procs = [
+            ProcInfo { pid: 100, ppid: 4, exe_name: "explorer.exe".into(), matches: false },
+            ProcInfo { pid: 200, ppid: 100, exe_name: "spotify.exe".into(), matches: true }, // Spotify root A (idle)
+            ProcInfo { pid: 201, ppid: 200, exe_name: "spotify.exe".into(), matches: true },
+            ProcInfo { pid: 300, ppid: 100, exe_name: "spotify.exe".into(), matches: true }, // Spotify root B
+            ProcInfo { pid: 301, ppid: 300, exe_name: "spotify.exe".into(), matches: true }, // Spotify audio worker C
+        ];
+        let sessions = [
+            SessionInfo { pid: 999, active: true, matches: false }, // Discord / game
+            SessionInfo { pid: 201, active: false, matches: true },
+            SessionInfo { pid: 301, active: true, matches: true },
+        ];
+        assert_eq!(select_target_pid(&sessions, &procs), Some(300));
+    }
+    #[test]
+    fn select_spotify_target_pid_handles_orphan_active_worker_and_restart() {
+        let procs = [ProcInfo { pid: 500, ppid: 400, exe_name: "spotify.exe".into(), matches: true }]; // ppid 400 exited
+        let sessions = [SessionInfo { pid: 500, active: true, matches: true }];
+        assert_eq!(select_target_pid(&sessions, &procs), Some(500));
+
+        // Only Discord/game active, no matching player processes
+        let other_only = [SessionInfo { pid: 777, active: true, matches: false }];
+        assert_eq!(select_target_pid(&other_only, &[]), None);
+    }
+    #[test]
+    fn is_spotify_exe_matches_win32_and_store_paths() {
+        assert!(is_spotify_exe(r"C:\Users\khang\AppData\Roaming\Spotify\Spotify.exe"));
+        assert!(is_spotify_exe(r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.2.3.4_x64__zpdnekdrzrea0\Spotify.exe"));
+        assert!(!is_spotify_exe(r"C:\Users\khang\AppData\Local\Discord\app-1.0.9\Discord.exe"));
+        assert!(!is_spotify_exe(r"C:\Users\khang\AppData\Roaming\Spotify\SpotifyHelper.exe"));
+    }
+    #[test]
+    fn matches_media_app_isolates_players_and_browsers_from_games_and_discord() {
+        // Spotify Win32 & Store
+        assert!(matches_media_app("Spotify.exe", r"C:\Users\khang\AppData\Roaming\Spotify\Spotify.exe"));
+        assert!(matches_media_app("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.2.3_x64__zpdnekdrzrea0\Spotify.exe"));
+        // Chrome / Edge / Brave / Firefox (YouTube & YouTube Music PWA)
+        assert!(matches_media_app("Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(matches_media_app("Chrome._crx_cinhimbnkkaeohfgghhklpknlkffjgod", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(matches_media_app("MSEdge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
+        assert!(matches_media_app("MSEdge._crx_abcd", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
+        assert!(matches_media_app("308046B0AF4A39CB", r"C:\Program Files\Mozilla Firefox\firefox.exe"));
+        assert!(matches_media_app("CocCoc", r"C:\Users\khang\AppData\Local\CocCoc\Browser\Application\browser.exe"));
+        // Desktop media players & UWP
+        assert!(matches_media_app("{6D809377-6AF0-444B-8957-A3773F02200E}\\VideoLAN\\VLC\\vlc.exe", r"C:\Program Files\VideoLAN\VLC\vlc.exe"));
+        assert!(matches_media_app("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", r"C:\Program Files\WindowsApps\AppleInc.AppleMusicWin_1.0_x64__nzyj5cx40ttqa\AppleMusic.exe"));
+        assert!(matches_media_app("com.github.th-ch.youtube-music", r"C:\Users\khang\AppData\Local\Programs\youtube-music\YouTube Music.exe"));
+        // Must NEVER match unrelated games or Discord
+        assert!(!matches_media_app("Spotify.exe", r"D:\Games\fo4\32837\mojitodata\fczf.exe"));
+        assert!(!matches_media_app("Spotify.exe", r"C:\Users\khang\AppData\Local\Discord\app-1.0.9275\Discord.exe"));
+        assert!(!matches_media_app("Chrome", r"D:\Games\fo4\32837\mojitodata\fczf.exe"));
+        assert!(!matches_media_app("Chrome", r"C:\Users\khang\AppData\Local\Discord\app-1.0.9275\Discord.exe"));
+        assert!(!matches_media_app("308046B0AF4A39CB", r"D:\Games\fo4\32837\mojitodata\fczf.exe"));
     }
 }

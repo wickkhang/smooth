@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
@@ -145,6 +145,7 @@ pub enum Tick {
     Lyric, // custom: spotify_lyrics
     DragHover,
     PillHover,
+    Backdrop, // custom: adaptive_pill
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -248,6 +249,7 @@ pub struct Services {
     pub power: Sender<power::Pick>,
     pub stats: Sender<Option<stats::Ask>>,
     pub clips: Sender<()>,
+    pub backdrop: SyncSender<Vec<os::backdrop::SampleReq>>, // custom: adaptive_pill
     pub loader: Loader,
 }
 impl Services {
@@ -466,6 +468,7 @@ impl App {
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
+        os::audio::set_spotify_only(st.cfg.custom.eq_spotify_only); // custom: spotify_eq
         st.user = util::user_name();
         st.todos = store::load(&file(TODOS));
         st.own = store::load(&file(OWN));
@@ -493,6 +496,7 @@ impl App {
             power: power::schemes(link.post(Msg::Schemes)),
             stats: jobs::stats(&link),
             clips: jobs::clips(&link),
+            backdrop: os::backdrop::start(link.post(Msg::Backdrop)), // custom: adaptive_pill
             loader: Loader::new(&link),
         };
         let writer = {
@@ -766,14 +770,23 @@ impl App {
                 || self.st.eq_morph.is_active()
                 || self.st.track_tx.is_some()
                 || self.lyric_anim_active
+                || self.st.pill_adapt.values().any(|a| a.is_animating())
                 || self.screens.iter().any(|s| s.has_quick_tx() || s.has_active_thumbs(now)));
         self.pacer.set_armed(active);
     }
 
     fn on_frame(&mut self, now: Instant) {
         self.pacer.ack();
-        let _dt = now.saturating_duration_since(self.last_frame).as_secs_f32().clamp(0.0, crate::eq_morph::MAX_FRAME_DT_S);
+        let dt = now.saturating_duration_since(self.last_frame).as_secs_f32().clamp(0.0, crate::eq_morph::MAX_FRAME_DT_S);
         self.last_frame = now;
+
+        let mut adapt_changed = false;
+        for a in self.st.pill_adapt.values_mut() {
+            adapt_changed |= a.advance(dt, self.motion.reduced);
+        }
+        if adapt_changed {
+            self.dirty |= topic::PILL;
+        }
 
         if self.st.eq_morph.is_active() {
             self.st.eq_morph.advance(now);
@@ -1000,6 +1013,112 @@ impl App {
                 }
             }
         }
+        // custom: adaptive_pill
+        if self.adaptive_pill_on() {
+            if !self.waiting(Tick::Backdrop) {
+                self.after(Tick::Backdrop, crate::adaptive_pill::ADAPTIVE_POLL_MS);
+            }
+        } else {
+            self.cancel(Tick::Backdrop);
+            if !self.st.pill_adapt.is_empty() {
+                self.st.pill_adapt.clear();
+                self.dirty |= topic::PILL;
+            }
+        }
+    }
+
+    fn adaptive_pill_on(&self) -> bool {
+        self.visible
+            && !self.game
+            && self.st.cfg.custom.adaptive_pill_text
+            && self.st.pal.edge.is_none()
+            && !self.solid()
+            && self.screens.iter().any(|s| s.side.shows(Island::Pill))
+    }
+
+    fn poke_backdrop(&mut self) {
+        if self.adaptive_pill_on() {
+            self.later(Tick::Backdrop, crate::adaptive_pill::ADAPTIVE_EVENT_DEBOUNCE_MS);
+        }
+    }
+
+    fn sample_backdrop(&mut self) {
+        if !self.adaptive_pill_on() {
+            return;
+        }
+        // Skip sampling while a floating popover/Quick Panel is open or animating over the pill.
+        if self.screens.iter().any(|s| s.has_pop() || s.has_quick_tx()) {
+            self.after(Tick::Backdrop, crate::adaptive_pill::ADAPTIVE_POLL_MS);
+            return;
+        }
+        let use_wall = self.wallpaper_glass();
+        let mut reqs = Vec::new();
+        let mut wall_samples = Vec::new();
+        let edge = self.st.cfg.bar.edge;
+        for s in &self.screens {
+            if !s.side.shows(Island::Pill) {
+                continue;
+            }
+            let Some((_, pill)) = s.bar.iter().find(|b| b.0 == Island::Pill) else { continue };
+            let r = pill.rect;
+            let k = s.scale;
+            if use_wall {
+                if let Some(bmp) = self.walls.get(&s.m.id) {
+                    let sx = bmp.w as f32 / s.m.w.max(1) as f32;
+                    let sy = bmp.h as f32 / s.m.h.max(1) as f32;
+                    let rx = ((r.x * k) * sx).round().max(0.0) as u32;
+                    let ry = ((r.y * k) * sy).round().max(0.0) as u32;
+                    let rw = ((r.w * k) * sx).round().max(1.0) as u32;
+                    let rh = ((r.h * k) * sy).round().max(1.0) as u32;
+                    let rgb = os::backdrop::sample_bitmap_region(bmp.w, bmp.h, &bmp.bgra, rx, ry, rw, rh);
+                    wall_samples.push(os::backdrop::Sample { monitor: s.m.id, rgb });
+                }
+                continue;
+            }
+            let off = (crate::adaptive_pill::ADAPTIVE_OFFSET_DIP * k).round() as i32;
+            let px_x = (r.x * k).round() as i32;
+            let px_y = (r.y * k).round() as i32;
+            let px_w = (r.w * k).round().max(2.0) as i32;
+            let px_h = (r.h * k).round().max(2.0) as i32;
+            let (lx, ly, lw, lh) = match edge {
+                Edge::Bottom => (px_x, px_y - off - 2, px_w, 2),
+                Edge::Top => (px_x, px_y + px_h + off, px_w, 2),
+                Edge::Left => (px_x + px_w + off, px_y, 2, px_h),
+                Edge::Right => (px_x - off - 2, px_y, 2, px_h),
+            };
+            let cx = lx.clamp(0, (s.m.w - 1).max(0));
+            let cy = ly.clamp(0, (s.m.h - 1).max(0));
+            let cw = lw.min((s.m.w - cx).max(1)).max(1);
+            let ch = lh.min((s.m.h - cy).max(1)).max(1);
+            reqs.push(os::backdrop::SampleReq { monitor: s.m.id, x: s.m.x + cx, y: s.m.y + cy, w: cw, h: ch });
+        }
+        if !wall_samples.is_empty() {
+            self.apply_backdrop(wall_samples, false);
+        }
+        if !reqs.is_empty() {
+            let _ = self.to.backdrop.try_send(reqs);
+        }
+        self.after(Tick::Backdrop, crate::adaptive_pill::ADAPTIVE_POLL_MS);
+    }
+
+    fn apply_backdrop(&mut self, samples: Vec<os::backdrop::Sample>, live: bool) {
+        if !self.adaptive_pill_on() {
+            return;
+        }
+        let now = Instant::now();
+        let lg = self.st.cfg.custom.liquid_glass;
+        let pal = self.st.pal;
+        let reduced = self.motion.reduced;
+        for sample in samples {
+            let luma = crate::adaptive_pill::effective_luma(sample.rgb, &pal, lg, live);
+            let adapt = self.st.pill_adapt.entry(sample.monitor).or_insert_with(|| crate::adaptive_pill::PillAdapt::new(pal.dark));
+            if adapt.feed(luma, now) {
+                if reduced {
+                    adapt.advance(1.0, true);
+                }
+                self.dirty |= topic::PILL;
+            }
+        }
     }
 
     fn tick(&mut self, t: Tick) {
@@ -1074,9 +1193,6 @@ impl App {
                 if self.st.toast.as_ref().is_some_and(|t| t.until <= now) {
                     self.st.toast = None;
                 }
-                if self.st.media_paused_until.is_some_and(|t| t <= now) {
-                    self.st.media_paused_until = None;
-                }
                 if self.st.code.as_ref().is_some_and(|c| c.until <= now) {
                     self.st.code = None;
                     if self.soft && self.panel() == Some(&What::Code) {
@@ -1086,6 +1202,7 @@ impl App {
                 self.shot_expires();
                 self.clip_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
+                self.sync_eq_morph();
             }
             Tick::Paste => self.go_on_pasting(),
             Tick::Land => self.land(),
@@ -1147,6 +1264,7 @@ impl App {
             }
             Tick::Lyric => self.sync_lyric(), // custom: spotify_lyrics
             Tick::PillHover => self.hover_pill(),
+            Tick::Backdrop => self.sample_backdrop(),
             Tick::DragHover => match self.drag_hover.take() {
                 Some(DragHover::App(mon, id, r)) => {
                     if self.panel() != Some(&What::Windows(id.clone())) {
@@ -1256,7 +1374,10 @@ impl App {
                 self.reserve();
                 self.look_around();
             }
-            Tick::Display => self.rebuild(),
+            Tick::Display => {
+                self.rebuild();
+                self.poke_backdrop();
+            }
             // Not while Explorer still has a screen to go.
             Tick::Rooms if !taskbar::calm(Duration::from_millis(100)) => self.after(Tick::Rooms, 100),
             Tick::Rooms => self.rooms.follow(),
@@ -1468,6 +1589,7 @@ impl App {
             return;
         }
         if ACTIVATED.contains(&code) {
+            self.poke_backdrop();
             self.activated();
             // Nothing of ours goes above what has just taken the whole screen: a game may lose it again over that.
             let full = wins::fullscreen(wins::foreground());
@@ -1670,15 +1792,18 @@ impl App {
         if playing {
             st.media_paused_until = None;
         } else if is_music {
-            if was_playing {
-                // Auto-collapse lyrics/media pill a few seconds after pausing.
-                st.media_paused_until = Some(Instant::now() + Duration::from_secs(4));
+            if was_playing || st.media_paused_until.is_none() {
+                // Auto-collapse lyrics/media pill 5 seconds after pausing into Dynamic Island idle dot.
+                st.media_paused_until = Some(Instant::now() + Duration::from_secs(5));
             }
         } else {
             st.media_paused_until = None;
         }
         st.silent = t.as_ref().filter(|t| !t.playing).map(|_| st.silent.unwrap_or_else(Instant::now));
         let track_changed = prev_id.is_some() && next_id.is_some() && prev_id != next_id;
+        if track_changed || (playing && !was_playing) {
+            os::audio::poke_spotify_eq(); // custom: spotify_eq
+        }
         st.track = t;
         if !playing {
             st.track_tx = None;
@@ -1854,11 +1979,15 @@ impl App {
                 self.tray_foreground(false);
                 self.replace_start();
                 self.look_at_keyboard();
+                self.poke_backdrop();
                 if self.game {
                     self.after(Tick::Windows, 40);
                 }
             }
-            Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
+            Msg::Windows(wins::Change::Moved) => {
+                self.after(Tick::Look, 60);
+                self.poke_backdrop();
+            }
             Msg::Windows(wins::Change::Banner) => {
                 self.to.notes(notify::Cmd::Look);
                 if self.banner.shown(Instant::now()) {
@@ -1919,6 +2048,7 @@ impl App {
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 self.dirty |= topic::ICONS;
             }
+            Msg::Backdrop(samples) => self.apply_backdrop(samples, !self.wallpaper_glass()),
             Msg::StartPins(v) => {
                 let v = v.unwrap_or_default();
                 if v.is_empty() {
@@ -2097,6 +2227,7 @@ impl App {
                 if other {
                     self.dirty |= topic::WALL;
                 }
+                self.poke_backdrop();
             }
             Msg::DesktopChanged => self.wallpaper(),
             Msg::Wallpapers(v) => {
@@ -3714,6 +3845,15 @@ impl App {
         }
         if was.custom.liquid_glass != now.custom.liquid_glass {
             self.after(Tick::Restyle, 0);
+            self.poke_backdrop();
+        }
+        if was.custom.adaptive_pill_text != now.custom.adaptive_pill_text {
+            if now.custom.adaptive_pill_text {
+                self.poke_backdrop();
+            } else {
+                self.st.pill_adapt.clear();
+                self.dirty |= topic::PILL;
+            }
         }
         // custom: spotify_eq
         if was.custom.eq_spotify_only != now.custom.eq_spotify_only {
@@ -3946,7 +4086,17 @@ impl App {
                     self.st.lyric.text = next_text;
                     self.st.lyric.changed_at = if self.motion.reduced { None } else { Some(now) };
                     self.st.lyric.words = match active.as_ref().map(|a| a.mode) {
-                        Some(LyricMode::WordSynced(w)) => w.clone(),
+                        Some(LyricMode::WordSynced(w)) => {
+                            let mut words = w.clone();
+                            // Bridge mid-line gaps between words so the highlight sweeps continuously from start to end without stalling.
+                            for i in 0..words.len().saturating_sub(1) {
+                                let next_start = words[i + 1].start_ms;
+                                if words[i].end_ms < next_start {
+                                    words[i].end_ms = next_start;
+                                }
+                            }
+                            words
+                        }
                         _ => Vec::new(),
                     };
                     self.st.lyric.word_anims = vec![WordAnim::default(); self.st.lyric.words.len()];

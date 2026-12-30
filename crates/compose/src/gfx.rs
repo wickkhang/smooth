@@ -268,14 +268,14 @@ impl Layer {
                 dir_blur.SetInput(0, Some(&current), true);
                 let _ = dir_blur.SetValue(D2D1_DIRECTIONALBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &motion_sigma.to_ne_bytes());
                 let _ = dir_blur.SetValue(D2D1_DIRECTIONALBLUR_PROP_ANGLE.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &90.0f32.to_ne_bytes());
-                let _ = dir_blur.SetValue(D2D1_DIRECTIONALBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_DIRECTIONALBLUR_OPTIMIZATION_BALANCED.0.to_ne_bytes());
+                let _ = dir_blur.SetValue(D2D1_DIRECTIONALBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_DIRECTIONALBLUR_OPTIMIZATION_SPEED.0.to_ne_bytes());
                 let _ = dir_blur.SetValue(D2D1_DIRECTIONALBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_BORDER_MODE_HARD.0.to_ne_bytes());
                 current = dir_blur.GetOutput()?;
             }
             if bridge_sigma >= 0.15 {
                 gauss_blur.SetInput(0, Some(&current), true);
                 let _ = gauss_blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &bridge_sigma.to_ne_bytes());
-                let _ = gauss_blur.SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0.to_ne_bytes());
+                let _ = gauss_blur.SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0.to_ne_bytes());
                 let _ = gauss_blur.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_BORDER_MODE_HARD.0.to_ne_bytes());
                 current = gauss_blur.GetOutput()?;
             }

@@ -1,6 +1,6 @@
 //! Track-change visual transition: Organic Shimmer (Step 1) + Dot-Noise Image Resolve (Step 2).
 use smooth_compose::Bitmap;
-use smooth_core::color::{rgb, Color};
+use smooth_core::color::Color;
 use smooth_platform::image::Pixels;
 use std::rc::Rc;
 use std::time::Instant;
@@ -22,7 +22,6 @@ pub const SHIMMER_RIM_WIDTH: f32 = 1.25;
 pub const SHIMMER_RIM_INSET: f32 = 0.6;
 pub const SHIMMER_RIM_OPACITY: f32 = 0.72;
 pub const SHIMMER_RGB_SHIFT: f32 = 0.045;
-pub const SHIMMER_PEARL_MIX: f32 = 0.40; // trộn 40% với (#7C8CFF, #C084FC, #5EEAD4)
 
 // B. Dot-Noise Image Resolve
 pub const DOT_PITCH: f32 = 2.0; // 15x15 chấm cho cover 30x30 DIP
@@ -45,25 +44,121 @@ pub const TEXT_ARTIST_DELAY_MS: f32 = 45.0;
 pub const TEXT_OLD_DY_PX: f32 = -3.0;
 pub const TEXT_NEW_DY_PX: f32 = 4.0;
 
-const PEARL: [Color; 3] = [rgb(0x7C8CFF), rgb(0xC084FC), rgb(0x5EEAD4)];
-const HUE_OFFSETS: [f32; 3] = [-25.0, 0.0, 35.0];
+const HUE_OFFSETS: [f32; 3] = [-16.0, 0.0, 18.0];
 
-/// Build a 3-stop iridescent palette from the album accent (or fallback) clamped in HSL
-/// (`S in [0.38, 0.65]`, `L in [0.58, 0.74]`, hue offsets `-25° / 0° / +35°`) and mixed 40% with pearl stops.
+fn normalize_shimmer_stop(c: Color, neutral_ok: bool) -> Color {
+    let (h, s, l) = c.hsl();
+    if neutral_ok && s < 0.08 {
+        return Color::from_hsl(h, s.min(0.08), l.clamp(0.56, 0.82)).alpha(1.0);
+    }
+    Color::from_hsl(h, s.clamp(0.28, 0.85), l.clamp(0.50, 0.78)).alpha(1.0)
+}
+
+/// Build a 3-stop analogous palette purely from `accent` (or `fallback`) without injecting hardcoded pink/cyan.
 pub fn build_palette(accent: Option<Color>, fallback: Color) -> [Color; 3] {
     let base = accent.unwrap_or(fallback);
     let (h, s, l) = base.hsl();
-    let sc = s.clamp(0.38, 0.65);
-    let lc = l.clamp(0.58, 0.74);
-    let mut out = [Color::WHITE; 3];
-    for i in 0..3 {
-        let stop = Color::from_hsl((h + HUE_OFFSETS[i]).rem_euclid(360.0), sc, lc);
-        let mixed = stop.mix(PEARL[i], SHIMMER_PEARL_MIX);
-        // Re-clamp HSL after RGB mix so complementary hues (e.g. warm stop + cyan pearl) stay vibrant.
-        let (mh, ms, ml) = mixed.hsl();
-        out[i] = Color::from_hsl(mh, ms.clamp(0.32, 0.85), ml.clamp(0.55, 0.78)).alpha(1.0);
+    let sc = s.clamp(0.34, 0.78);
+    let lc = l.clamp(0.54, 0.74);
+    [
+        Color::from_hsl((h + HUE_OFFSETS[0]).rem_euclid(360.0), sc, (lc + 0.04).min(0.80)).alpha(1.0),
+        Color::from_hsl(h.rem_euclid(360.0), sc, lc).alpha(1.0),
+        Color::from_hsl((h + HUE_OFFSETS[2]).rem_euclid(360.0), (sc * 0.95).clamp(0.30, 0.80), (lc - 0.03).max(0.48)).alpha(1.0),
+    ]
+}
+
+/// Extract a 3-stop palette directly from the album cover's `16×16` pixel grid so transition colors
+/// genuinely reflect the cover artwork's own colors (falling back to subtle monochrome tones for B&W covers).
+pub fn extract_cover_palette(grid: &[Color; 256], accent: Option<Color>, fallback: Color) -> [Color; 3] {
+    const BUCKETS: usize = 24;
+    let mut w = [0.0f32; BUCKETS];
+    let mut sum = [(0.0f32, 0.0f32, 0.0f32); BUCKETS];
+    let mut avg_rgb = (0.0f32, 0.0f32, 0.0f32);
+    let mut opaque_n = 0.0f32;
+
+    for &c in grid {
+        if c.a < 0.5 {
+            continue;
+        }
+        opaque_n += 1.0;
+        avg_rgb.0 += c.r;
+        avg_rgb.1 += c.g;
+        avg_rgb.2 += c.b;
+        let (h, s, l) = c.hsl();
+        let lum_w = (1.0 - (2.0 * l - 1.0).abs()).powf(0.6);
+        let k = s.powf(0.85) * lum_w;
+        if s < 0.12 || k < 0.05 {
+            continue;
+        }
+        let b = ((h / (360.0 / BUCKETS as f32)) as usize) % BUCKETS;
+        w[b] += k;
+        sum[b].0 += c.r * k;
+        sum[b].1 += c.g * k;
+        sum[b].2 += c.b * k;
     }
-    out
+
+    if opaque_n <= 0.0 {
+        return build_palette(accent, fallback);
+    }
+
+    // Collect candidate chromatic buckets sorted by visual weight descending.
+    let mut cands: Vec<(f32, f32, Color)> = (0..BUCKETS)
+        .filter(|&i| w[i] > 0.15)
+        .map(|i| {
+            let c = Color { r: sum[i].0 / w[i], g: sum[i].1 / w[i], b: sum[i].2 / w[i], a: 1.0 };
+            let (h, _, _) = c.hsl();
+            (w[i], h, c)
+        })
+        .collect();
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let hue_dist = |a: f32, b: f32| {
+        let d = (a - b).abs();
+        d.min(360.0 - d)
+    };
+
+    let mut picked: Vec<(f32, Color)> = Vec::with_capacity(3);
+    for min_sep in [32.0f32, 18.0f32] {
+        for &(_, h, c) in &cands {
+            if picked.len() >= 3 {
+                break;
+            }
+            if picked.iter().all(|&(ph, _)| hue_dist(h, ph) >= min_sep) {
+                picked.push((h, normalize_shimmer_stop(c, false)));
+            }
+        }
+        if picked.len() >= 3 {
+            break;
+        }
+    }
+
+    match picked.len() {
+        3 => [picked[0].1, picked[1].1, picked[2].1],
+        2 => {
+            let mid = normalize_shimmer_stop(picked[0].1.mix(picked[1].1, 0.5), false);
+            [picked[0].1, mid, picked[1].1]
+        }
+        1 => {
+            // Single chromatic hue on cover: create 3 cohesive tonal variations of that exact cover hue.
+            let (h, s, l) = picked[0].1.hsl();
+            [
+                Color::from_hsl((h - 10.0).rem_euclid(360.0), (s * 0.90).clamp(0.25, 0.85), (l + 0.08).min(0.82)).alpha(1.0),
+                picked[0].1,
+                Color::from_hsl((h + 12.0).rem_euclid(360.0), s.clamp(0.28, 0.85), (l - 0.07).max(0.46)).alpha(1.0),
+            ]
+        }
+        _ => {
+            // Monochrome / B&W album cover: keep a clean silver/warm-neutral palette from the cover itself.
+            let avg = Color { r: avg_rgb.0 / opaque_n, g: avg_rgb.1 / opaque_n, b: avg_rgb.2 / opaque_n, a: 1.0 };
+            let (h, s, _) = avg.hsl();
+            let s = s.min(0.10);
+            [
+                Color::from_hsl(h, s, 0.62).alpha(1.0),
+                Color::from_hsl(h, s, 0.78).alpha(1.0),
+                Color::from_hsl(h, s, 0.52).alpha(1.0),
+            ]
+        }
+    }
 }
 
 /// Downsample cover artwork to a `16×16` un-premultiplied RGB grid using `Pixels::shrink(16, 16)`.
@@ -253,7 +348,11 @@ impl TrackTx {
         now: Instant,
     ) -> Self {
         let (new_cover_ready, new_cover_16, palette) = match new_cover {
-            Some((p, accent)) => (true, Some(sample_cover_16(p)), build_palette(accent, fallback)),
+            Some((p, accent)) => {
+                let grid = sample_cover_16(p);
+                let pal = extract_cover_palette(&grid, accent, fallback);
+                (true, Some(grid), pal)
+            }
             None => (false, None, build_palette(None, fallback)),
         };
         Self {
@@ -299,9 +398,10 @@ impl TrackTx {
         }
         match new_cover {
             Some((p, accent)) => {
+                let grid = sample_cover_16(p);
                 self.new_cover_ready = true;
-                self.new_cover_16 = Some(sample_cover_16(p));
-                self.palette = build_palette(accent, fallback);
+                self.palette = extract_cover_palette(&grid, accent, fallback);
+                self.new_cover_16 = Some(grid);
             }
             None => {
                 self.new_cover_ready = false;
@@ -313,9 +413,10 @@ impl TrackTx {
 
     /// Supply cover artwork that arrived after track metadata.
     pub fn on_artwork_ready(&mut self, p: &Pixels, accent: Option<Color>, fallback: Color) {
+        let grid = sample_cover_16(p);
         self.new_cover_ready = true;
-        self.new_cover_16 = Some(sample_cover_16(p));
-        self.palette = build_palette(accent, fallback);
+        self.palette = extract_cover_palette(&grid, accent, fallback);
+        self.new_cover_16 = Some(grid);
     }
 
     pub fn old_cover(&self) -> Option<&Bitmap> {
@@ -588,6 +689,7 @@ impl TrackTx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smooth_core::color::rgb;
     use std::time::Duration;
 
     #[test]
@@ -602,9 +704,30 @@ mod tests {
                 assert!(c.b >= 0.0 && c.b <= 1.0);
                 let (_, s, l) = c.hsl();
                 assert!(s >= 0.25 && s <= 0.90, "unexpected saturation {s} for {accent:?}");
-                assert!(l >= 0.50 && l <= 0.85, "unexpected lightness {l} for {accent:?}");
+                assert!(l >= 0.45 && l <= 0.85, "unexpected lightness {l} for {accent:?}");
             }
             assert_ne!(pal[0].hex(), pal[2].hex());
+        }
+    }
+
+    #[test]
+    fn extract_cover_palette_stays_faithful_to_artwork_colors() {
+        // Half warm orange-red, half golden yellow: must stay warm (hue < 90° or > 330°), never pink/blue!
+        let mut grid = [rgb(0xe04f26); 256];
+        for px in &mut grid[128..] {
+            *px = rgb(0xf0b429);
+        }
+        let pal = extract_cover_palette(&grid, None, rgb(0x7aa2f7));
+        for c in pal {
+            let (h, _, _) = c.hsl();
+            assert!(h < 80.0 || h > 330.0, "warm cover should not drift into pink/blue, got hue={h}");
+        }
+        // Monochrome grayscale cover must stay neutral (low saturation).
+        let bw = [rgb(0x505050); 256];
+        let bw_pal = extract_cover_palette(&bw, None, rgb(0x7aa2f7));
+        for c in bw_pal {
+            let (_, s, _) = c.hsl();
+            assert!(s <= 0.12, "B&W cover should stay neutral, got sat={s}");
         }
     }
 

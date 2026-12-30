@@ -468,7 +468,7 @@ pub struct Page {
     focus: Option<Frame>,
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
-    marquee: Option<(Rect, String, Marquee)>,
+    marquee: Option<(Rect, String, Color, Marquee)>,
     verse: Option<(Rect, String, Verse)>,
     sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
@@ -676,21 +676,22 @@ impl Page {
         match self.out.marquee.clone() {
             Some((r, t, s)) => {
                 let r = px(r, k);
-                if self.marquee.as_ref().is_none_or(|m| m.0 != r || m.1 != t) {
+                if self.marquee.as_ref().is_none_or(|m| m.0 != r || m.1 != t || m.2 != s.color) {
                     if let Some(m) = self.marquee.take() {
-                        self.part_out(cx, m.2.visual.cast()?, soft)?;
+                        self.part_out(cx, m.3.visual.cast()?, soft)?;
                     }
+                    let col = s.color;
                     let m = Marquee::new(cx.gfx, r, k, &t, s, cx.st.rtl && reads_rtl(&t))?;
                     if soft {
                         fade(&m.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                     }
                     kids.InsertAtTop(&m.visual)?;
-                    self.marquee = Some((r, t, m));
+                    self.marquee = Some((r, t, col, m));
                 }
             }
             None => {
                 if let Some(m) = self.marquee.take() {
-                    self.part_out(cx, m.2.visual.cast()?, soft)?;
+                    self.part_out(cx, m.3.visual.cast()?, soft)?;
                 }
             }
         }
@@ -1292,8 +1293,48 @@ impl Surface {
         std::mem::replace(&mut self.page, next).remove(&self.glass);
         Ok(())
     }
+    /// Pure GPU DirectComposition transform for Quick Panel open/close (zero D2D repaints, locked native Hz).
+    /// Note: never call `SetOffset` on `page.root`/`page.above` because `Glass::pin` drives their `Offset` via ExpressionAnimation!
+    pub fn set_quick_visual(&self, cx: &Cx, frame: Option<crate::quick_anim::QuickFrame>) -> Result<()> {
+        match frame {
+            Some(f) => {
+                let (opacity, sc, _offset_y) = f.item_state(0, 1);
+                let center = Vector3 { X: f.anchor_local.0 * cx.scale, Y: f.anchor_local.1 * cx.scale, Z: 0.0 };
+                let scale_v = Vector3 { X: sc, Y: sc, Z: 1.0 };
+                for v in [&self.page.root, &self.page.above] {
+                    let _ = v.StopAnimation(h!("Opacity"));
+                    let _ = v.SetOpacity(opacity.clamp(0.0, 1.0));
+                    let _ = v.SetCenterPoint(center);
+                    let _ = v.SetScale(scale_v);
+                }
+                if !f.open {
+                    if let Some(h) = &self.page.hover {
+                        let _ = h.hide(Duration::ZERO);
+                    }
+                    if let Some(h) = &self.page.focus {
+                        let _ = h.hide(Duration::ZERO);
+                    }
+                    if let Some(body) = &self.page.body {
+                        let _ = body.hover.hide(Duration::ZERO);
+                        if let Some(h) = &body.focus {
+                            let _ = h.hide(Duration::ZERO);
+                        }
+                    }
+                }
+            }
+            None => {
+                for v in [&self.page.root, &self.page.above] {
+                    let _ = v.StopAnimation(h!("Opacity"));
+                    let _ = v.SetOpacity(1.0);
+                    let _ = v.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 });
+                }
+            }
+        }
+        Ok(())
+    }
     /// Repaint the chrome layer of a Quick Panel with choreography and optional motion/bridge blur.
-    pub fn paint_quick_frame(&mut self, cx: &Cx, frame: Option<crate::quick_anim::QuickFrame>, motion_sigma: f32, bridge_sigma: f32) -> Result<()> {
+    #[allow(dead_code)]
+    pub fn paint_quick_frame(&mut self, cx: &Cx, frame: Option<crate::quick_anim::QuickFrame>, motion_sigma: f32, bridge_sigma: f32, body_opacity: f32) -> Result<()> {
         let mut out = Out::default();
         self.page.chrome.paint_blurred(self.rect.w, self.rect.h, cx.scale, motion_sigma, bridge_sigma, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
@@ -1302,6 +1343,25 @@ impl Surface {
             out = ui.out;
         })?;
         self.page.out = out;
+        if let Some(body) = &self.page.body {
+            let op = if frame.is_none() { 1.0 } else { body_opacity.clamp(0.0, 1.0) };
+            let _ = body.clip.StopAnimation(h!("Opacity"));
+            let _ = body.clip.SetOpacity(op);
+        }
+        if frame.is_some_and(|f| !f.open) {
+            if let Some(f) = &self.page.hover {
+                let _ = f.hide(Duration::ZERO);
+            }
+            if let Some(f) = &self.page.focus {
+                let _ = f.hide(Duration::ZERO);
+            }
+            if let Some(body) = &self.page.body {
+                let _ = body.hover.hide(Duration::ZERO);
+                if let Some(f) = &body.focus {
+                    let _ = f.hide(Duration::ZERO);
+                }
+            }
+        }
         Ok(())
     }
     /// A point of the overlay as a point of the page, if it is on this glass.

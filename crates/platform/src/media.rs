@@ -326,8 +326,9 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut watch: Option<Watch> = None;
         let mut picked: Option<(Session, String)> = None;
         let mut song = (String::new(), String::new(), None);
-        // Has a missing cover been asked for a second time?
-        let mut again = false;
+        // Bounded retry backoff when a player announces track metadata before attaching its thumbnail stream.
+        const COVER_RETRY_MS: [u64; 5] = [250, 500, 900, 1500, 2500];
+        let mut cover_retries: usize = 0;
         let mut last: Option<Track> = None;
         let (mut news, mut wish) = (News { sessions: true, ..Default::default() }, None);
         let mut transports = Vec::new();
@@ -410,33 +411,58 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     Some(Cmd::Seek(t)) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
                     _ => Ok(()),
                 };
-                if !(news.song || again || song.0.is_empty()) && song.2.is_none() {
-                    (news.song, again) = (true, true);
+                if !news.song && !song.0.is_empty() && song.2.is_none() && cover_retries < COVER_RETRY_MS.len() {
+                    news.song = true;
                 }
                 if news.song {
                     if let Ok(p) = answer(s.TryGetMediaPropertiesAsync()) {
                         let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
                         let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+                        let same_song = song.0 == title && song.1 == artist;
                         let new = p.Thumbnail().ok().and_then(|t| cover(&t));
+                        // Never wipe a valid cached cover for the same song on a transient thumbnail read failure.
+                        let next_cover = match new {
+                            Some(px) => Some(Arc::new(px)),
+                            None if same_song => song.2.clone(),
+                            None => None,
+                        };
+                        if !same_song {
+                            cover_retries = 0;
+                        }
+                        if next_cover.is_some() {
+                            cover_retries = 0;
+                        }
                         // Keep the same picture object when nothing changed, so nothing is redrawn.
-                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
+                        let keep = same_song && song.2.as_deref() == next_cover.as_deref();
                         if !keep {
-                            again &= song.0 == title && song.1 == artist;
-                            song = (title, artist, new.map(Arc::new));
+                            song = (title, artist, next_cover);
                         }
                     }
                 }
             } else {
                 song = Default::default();
+                cover_retries = 0;
             }
             let now = watch.as_ref().and_then(|w| read(&w.session, &song, &all).ok()).filter(|t| !t.title.is_empty());
             if now != last {
                 last = now.clone();
                 post(now);
             }
-            (news, wish) = match rx.recv() {
-                Ok(c) => gather(c, &rx),
-                Err(_) => break,
+            let wait_cover = watch.is_some() && !song.0.is_empty() && song.2.is_none() && cover_retries < COVER_RETRY_MS.len();
+            (news, wish) = if wait_cover {
+                match rx.recv_timeout(Duration::from_millis(COVER_RETRY_MS[cover_retries])) {
+                    Ok(c) => gather(c, &rx),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        cover_retries += 1;
+                        (News { song: true, ..Default::default() }, None)
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(c) => gather(c, &rx),
+                    Err(_) => break,
+                }
             };
         }
     });

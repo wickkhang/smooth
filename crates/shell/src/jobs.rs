@@ -46,6 +46,7 @@ pub static DOCUMENTS: Turn = Turn(AtomicU64::new(0));
 pub enum Msg {
     /// What is pinned in the Start menu of Windows, if it tells.
     StartPins(Option<Vec<smooth_core::tasks::Shortcut>>),
+    Backdrop(Vec<os::backdrop::Sample>), // custom: adaptive_pill
     Key(os::keys::Key),
     Track(Option<os::media::Track>),
     Lyrics((u64, Option<Arc<smooth_core::lyrics::SyncedLyrics>>)), // custom: spotify_lyrics

@@ -574,6 +574,21 @@ impl Glass {
         }
         Ok(())
     }
+    /// Direct per-frame shape update without spawning COM keyframe animations (for external spring drivers).
+    pub fn set_shape_direct(&self, s: Shape) -> Result<()> {
+        let now = Instant::now();
+        let target = self.numbers(s);
+        let mut vals = self.values.borrow_mut();
+        for (i, a) in vals.iter_mut().enumerate() {
+            if (a.target() - target[i]).abs() < 1e-4 && a.settled(now) {
+                continue;
+            }
+            a.set(target[i]);
+            let _ = self.props.StopAnimation(NAMES[i]);
+            self.props.InsertScalar(NAMES[i], target[i])?;
+        }
+        Ok(())
+    }
     /// Put what has arrived where it belongs once more. A spring that runs while the screen is off can get
     /// stuck on its way, and nothing tells.
     pub fn settle(&self) -> Result<()> {
@@ -625,6 +640,11 @@ impl Glass {
         self.visible.set(false);
         self.fade_until.set(None);
         self.root.SetIsVisible(false)
+    }
+    /// Directly set root opacity without spawning a keyframe animation (stops any running Opacity animation first).
+    pub fn set_opacity(&self, opacity: f32) -> Result<()> {
+        let _ = self.root.StopAnimation(h!("Opacity"));
+        self.root.SetOpacity(opacity.clamp(0.0, 1.0))
     }
     /// Have all of it drawn again for a moment. Windows keeps the blur it has until something in front of
     /// it changes, even one that was made while other glass was open.

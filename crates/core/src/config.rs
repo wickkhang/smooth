@@ -1128,6 +1128,7 @@ pub struct Custom {
     // 4. Visual & Glass
     pub liquid_glass: bool,
     pub liquid_glass_sheen: bool,
+    pub adaptive_pill_text: bool,
     // 5. Motion & Animations
     pub quick_container_anim: bool,
     pub quick_motion_blur: bool,
@@ -1393,6 +1394,7 @@ impl Default for Custom {
             eq_delay_ms: 25,
             liquid_glass: true,
             liquid_glass_sheen: true,
+            adaptive_pill_text: true,
             quick_container_anim: true,
             quick_motion_blur: true,
             fps_cap: FpsCap::Native,

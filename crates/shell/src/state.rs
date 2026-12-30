@@ -650,6 +650,8 @@ pub struct State {
     /// While a contrast theme is on in Windows, its colours are the ones to use.
     pub contrast: Option<Contrast>,
     pub pal: Palette,
+    /// Per-monitor adaptive foreground contrast for Dynamic Island / Pill.
+    pub pill_adapt: HashMap<isize, crate::adaptive_pill::PillAdapt>,
     /// Taken from the wallpaper.
     pub accent: Color,
     /// Local time in seconds.
@@ -981,6 +983,7 @@ impl State {
             keys: None,
             bright: None,
             media_paused_until: None,
+            pill_adapt: HashMap::new(),
             tray: vec![],
             tray_drag: None,
             weather: None,
@@ -1351,6 +1354,24 @@ impl State {
     /// The music, if the pill is to show it.
     pub fn music(&self) -> Option<&os::media::Track> {
         self.track.as_ref().filter(|t| self.heard(t))
+    }
+    /// Foreground light factor (`1.0` = light text/icons, `0.0` = dark text/icons) for `Island::Pill` on `monitor`.
+    pub fn pill_fg_light(&self, monitor: isize) -> f32 {
+        let default = if self.pal.dark { 1.0 } else { 0.0 };
+        if !self.cfg.custom.adaptive_pill_text || self.pal.edge.is_some() || self.cfg.look.glass == smooth_core::config::Glass::Solid || !self.look.transparency {
+            return default;
+        }
+        self.pill_adapt.get(&monitor).map_or(default, |a| a.fg_light)
+    }
+    /// Palette for `Island::Pill` on `monitor`, adapted to the background brightness behind it.
+    pub fn pill_palette(&self, monitor: isize) -> Palette {
+        if !self.cfg.custom.adaptive_pill_text || self.pal.edge.is_some() || self.cfg.look.glass == smooth_core::config::Glass::Solid || !self.look.transparency {
+            return self.pal;
+        }
+        let Some(a) = self.pill_adapt.get(&monitor) else {
+            return self.pal;
+        };
+        crate::adaptive_pill::adapted_palette(&self.pal, a.fg_light)
     }
     fn heard(&self, t: &os::media::Track) -> bool {
         self.cfg.pill.music

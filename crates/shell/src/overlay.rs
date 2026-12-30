@@ -66,7 +66,10 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 }
 /// Whether a panel that could grow out of an island opens beside the bar instead. Start can do so on its own.
 pub fn floats(st: &State, w: &What) -> bool {
-    panel_owner(w).is_some() && (st.cfg.bar.floats() || *w == What::Start && st.cfg.search.start_at != StartAt::Pill)
+    panel_owner(w).is_some()
+        && (st.cfg.bar.floats()
+            || *w == What::Start && st.cfg.search.start_at != StartAt::Pill
+            || (st.cfg.custom.dynamic_island && panel_owner(w) == Some(Island::Status)))
 }
 
 /// The island that normally expands, even when the panel is set to float.
@@ -76,6 +79,40 @@ pub fn panel_owner(w: &What) -> Option<Island> {
         What::Quick(_) => Some(Island::Status),
         _ => layout::widget_owner(w),
     }
+}
+
+/// Resolve the live anchor rect and corner radius for a closing floating Quick Panel.
+/// Never falls back to `fallback_panel` verbatim so the glass container always shrinks visibly toward its trigger.
+fn resolve_quick_anchor_from(bar: &[(Island, Surface)], saved_anchor: Option<Rect>, st: &State, fallback_panel: Rect) -> (Rect, f32) {
+    let anchor = if !st.cfg.custom.dynamic_island {
+        bar.iter().find(|b| b.0 == Island::Status).map(|b| b.1.rect)
+    } else {
+        bar.iter().find(|b| b.0 == Island::Pill).map(|(_, pill)| {
+            pill.page
+                .out
+                .spots
+                .iter()
+                .find(|s| matches!(s.act, Act::Toggle(What::Quick(Quick::Main))))
+                .map(|s| s.r.offset(pill.rect.x, pill.rect.y))
+                .unwrap_or_else(|| {
+                    let w = 110.0f32.min(pill.rect.w);
+                    let h = views::bar::PILL_H.min(pill.rect.h);
+                    rect(pill.rect.right() - w, pill.rect.y, w, h)
+                })
+        })
+    }
+    .or(saved_anchor)
+    .unwrap_or_else(|| {
+        let (aw, ah) = (96.0f32.min(fallback_panel.w), 40.0f32.min(fallback_panel.h));
+        match st.cfg.bar.edge {
+            Edge::Top => rect(fallback_panel.right() - aw, fallback_panel.y, aw, ah),
+            Edge::Bottom => rect(fallback_panel.right() - aw, fallback_panel.bottom() - ah, aw, ah),
+            Edge::Left => rect(fallback_panel.x, fallback_panel.bottom() - ah, aw, ah),
+            Edge::Right => rect(fallback_panel.right() - aw, fallback_panel.bottom() - ah, aw, ah),
+        }
+    });
+    let r = views::radius(st, &What::Island(Island::Status), (anchor.w, anchor.h));
+    (anchor, r)
 }
 /// The places of the islands while that is open. The pill of an upright bar says less where it would lie down on it.
 pub fn arrange(st: &State, sh: &Shared, ctx: &mut Ctx, open: Option<&Panel>, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
@@ -263,6 +300,8 @@ pub struct Overlay {
     target: Option<[Frame; 2]>,
     leaving: Vec<(Surface, Option<Carrier>)>,
     quick_tx: Option<QuickTransition>,
+    quick_anchor: Option<Rect>,
+    docked_quick_closing: Option<What>,
     /// Drag previews fading out after a drop, and when to remove them.
     fading_drags: Vec<(ContainerVisual, Instant)>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
@@ -377,6 +416,8 @@ impl Overlay {
             target: None,
             leaving: vec![],
             quick_tx: None,
+            quick_anchor: None,
+            docked_quick_closing: None,
             fading_drags: vec![],
             shot_flight: None,
             held: None,
@@ -708,12 +749,19 @@ impl Overlay {
                             let _ = s.glass.style(&self.style, &st.pal);
                         }
                     }
-                    let quick_anim = st.cfg.custom.quick_container_anim;
+                    let quick_anim = st.cfg.custom.quick_container_anim && !motion.reduced;
+                    if *i == Island::Status && !quick_anim && self.docked_quick_closing.is_some() {
+                        self.docked_quick_closing = None;
+                        self.quick_tx = None;
+                        self.quick_anchor = None;
+                    }
                     let is_status_quick_open = quick_anim && *i == Island::Status && matches!(s.what, What::Island(_)) && matches!(what, What::Quick(_));
-                    let is_status_quick_close = quick_anim && *i == Island::Status && matches!(s.what, What::Quick(_)) && matches!(what, What::Island(_));
+                    let is_status_quick_reopen = quick_anim && *i == Island::Status && self.docked_quick_closing.is_some() && matches!(what, What::Quick(_));
+                    let is_status_quick_close = quick_anim && *i == Island::Status && self.docked_quick_closing.is_none() && matches!(s.what, What::Quick(_)) && matches!(what, What::Island(_));
+                    let is_status_quick_closing_hold = quick_anim && *i == Island::Status && self.docked_quick_closing.is_some() && matches!(what, What::Island(_));
                     // Growing swings a little, going back does not.
                     let pill_eq_morphing = *i == Island::Pill && matches!(what, What::Island(Island::Pill)) && st.eq_morph.is_active();
-                    let spring = if is_status_quick_open || is_status_quick_close || pill_eq_morphing {
+                    let spring = if is_status_quick_open || is_status_quick_reopen || is_status_quick_close || is_status_quick_closing_hold || pill_eq_morphing {
                         None
                     } else {
                         match panel {
@@ -724,17 +772,63 @@ impl Overlay {
                     };
                     let prev_rect = s.rect;
                     let mut update = || -> Result<()> {
+                        if is_status_quick_close {
+                            let now = Instant::now();
+                            let status_r = views::radius(st, &What::Island(Island::Status), (r.w, r.h));
+                            let panel_r = views::radius(st, &s.what, (prev_rect.w, prev_rect.h));
+                            self.docked_quick_closing = Some(s.what.clone());
+                            let tx = if let Some(tx) = self.quick_tx.as_mut().filter(|t| !t.floating) {
+                                tx.update_rects(*r, prev_rect, status_r, panel_r);
+                                if tx.open {
+                                    tx.set_open(false, motion, now);
+                                }
+                                tx
+                            } else {
+                                let tx = QuickTransition::new_closing(*r, prev_rect, status_r, panel_r, st.cfg.bar.edge, false, motion, now);
+                                let (ax, ay) = tx.anchor_uv();
+                                let _ = s.glass.set_anchor(ax, ay);
+                                self.quick_tx.insert(tx)
+                            };
+                            let sample = tx.sample(now, self.scale);
+                            s.glass.set_shape_direct(Shape { rect: px(sample.rect, self.scale), radius: sample.radius * self.scale })?;
+                            let _ = s.set_quick_visual(&cx, Some(sample.frame));
+                            return Ok(());
+                        }
+                        if is_status_quick_closing_hold {
+                            if let Some(tx) = self.quick_tx.as_mut().filter(|t| !t.floating) {
+                                let status_r = views::radius(st, &What::Island(Island::Status), (r.w, r.h));
+                                let panel_r = views::radius(st, &s.what, (prev_rect.w, prev_rect.h));
+                                tx.update_rects(*r, prev_rect, status_r, panel_r);
+                            }
+                            return Ok(());
+                        }
                         // It is raised in any case: when painting is tried again, it counts as open already.
                         let painted = s.update(&cx, &what, *r, dirty, spring);
                         if is_status_quick_open {
                             let now = Instant::now();
-                            let tx = QuickTransition::new(prev_rect, *r, views::radius(st, &What::Island(Island::Status), (prev_rect.w, prev_rect.h)), views::radius(st, &what, (r.w, r.h)), st.cfg.bar.edge, false, motion, now);
+                            self.quick_anchor = Some(prev_rect);
+                            self.docked_quick_closing = None;
+                            let mut tx = QuickTransition::new(prev_rect, *r, views::radius(st, &What::Island(Island::Status), (prev_rect.w, prev_rect.h)), views::radius(st, &what, (r.w, r.h)), st.cfg.bar.edge, false, motion, now);
                             let (ax, ay) = tx.anchor_uv();
                             let _ = s.glass.set_anchor(ax, ay);
+                            let sample = tx.sample(now, self.scale);
+                            let _ = s.glass.set_shape_direct(Shape { rect: px(sample.rect, self.scale), radius: sample.radius * self.scale });
+                            let _ = s.set_quick_visual(&cx, Some(sample.frame));
                             self.quick_tx = Some(tx);
-                        } else if is_status_quick_close {
+                        } else if is_status_quick_reopen {
+                            let now = Instant::now();
+                            self.docked_quick_closing = None;
                             if let Some(tx) = self.quick_tx.as_mut().filter(|t| !t.floating) {
-                                tx.set_open(false, motion, Instant::now());
+                                let anchor_rect = self.quick_anchor.unwrap_or(tx.anchor_rect);
+                                let status_r = views::radius(st, &What::Island(Island::Status), (anchor_rect.w, anchor_rect.h));
+                                let panel_r = views::radius(st, &what, (r.w, r.h));
+                                tx.update_rects(anchor_rect, *r, status_r, panel_r);
+                                if !tx.open {
+                                    tx.set_open(true, motion, now);
+                                }
+                                let sample = tx.sample(now, self.scale);
+                                let _ = s.glass.set_shape_direct(Shape { rect: px(sample.rect, self.scale), radius: sample.radius * self.scale });
+                                let _ = s.set_quick_visual(&cx, Some(sample.frame));
                             }
                         }
                         if opens || held {
@@ -850,18 +944,29 @@ impl Overlay {
                     let jump = matches!(p.what, What::Menu(_)) && changed;
                     // From one app to the next the pointer is waiting for the pictures.
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
-                    if idx == 0 && matches!(p.what, What::Quick(_)) && st.cfg.custom.quick_container_anim {
+                    if idx == 0 && matches!(s.what, What::Quick(_)) && matches!(p.what, What::Quick(_)) && st.cfg.custom.quick_container_anim && !motion.reduced {
+                        self.quick_anchor = Some(p.from);
                         if let Some(tx) = self.quick_tx.as_mut().filter(|t| t.floating) {
+                            let now = Instant::now();
                             let anchor_r = views::radius(st, &What::Island(Island::Status), (p.from.w, p.from.h));
                             tx.update_rects(p.from, r, anchor_r, views::radius(st, &p.what, (r.w, r.h)));
                             if !tx.open {
-                                tx.set_open(true, motion, Instant::now());
+                                tx.set_open(true, motion, now);
                             }
                             note(s.update(&cx, &p.what, r, dirty, None));
+                            let sample = tx.sample(now, self.scale);
+                            let _ = s.glass.set_shape_direct(Shape { rect: px(sample.rect, self.scale), radius: sample.radius * self.scale });
+                            let _ = s.glass.set_opacity(sample.glass_opacity);
+                            let _ = s.set_quick_visual(&cx, Some(sample.frame));
                         } else {
                             note(s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) }));
                         }
                     } else {
+                        if idx == 0 && self.quick_tx.as_ref().is_some_and(|t| t.floating) {
+                            self.quick_tx = None;
+                            self.quick_anchor = None;
+                            let _ = s.glass.set_opacity(1.0);
+                        }
                         note(s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) }));
                     }
                 }
@@ -890,19 +995,24 @@ impl Overlay {
                     }
                     if idx == 0 && matches!(p.what, What::Quick(_)) && st.cfg.custom.quick_container_anim {
                         let now = Instant::now();
+                        self.quick_anchor = Some(p.from);
                         let anchor_r = views::radius(st, &What::Island(Island::Status), (p.from.w, p.from.h));
                         let panel_r = views::radius(st, &p.what, (r.w, r.h));
                         let mut tx = QuickTransition::new(p.from, r, anchor_r, panel_r, st.cfg.bar.edge, true, motion, now);
                         let uv = tx.anchor_uv();
                         let make = || -> Result<Surface> {
-                            let mut s = Surface::new(&cx, &self.style, size, &p.what, r, uv)?;
+                            let s = Surface::new(&cx, &self.style, size, &p.what, r, uv)?;
                             self.panels.Children()?.InsertAtTop(&s.glass.root)?;
                             s.glass.show()?;
-                            let sample = tx.sample(now, self.scale);
-                            s.glass.move_to(Shape { rect: px(sample.rect, self.scale), radius: sample.radius * self.scale }, None)?;
-                            if !motion.reduced {
-                                let (ms, bs) = if st.cfg.custom.quick_motion_blur { (sample.motion_sigma, sample.bridge_sigma) } else { (0.0, 0.0) };
-                                let _ = s.paint_quick_frame(&cx, Some(sample.frame), ms, bs);
+                            if motion.reduced {
+                                s.glass.set_opacity(1.0)?;
+                                s.glass.move_to(Shape { rect: px(r, self.scale), radius: panel_r * self.scale }, None)?;
+                                self.quick_tx = None;
+                            } else {
+                                let sample = tx.sample(now, self.scale);
+                                s.glass.set_shape_direct(Shape { rect: px(sample.rect, self.scale), radius: sample.radius * self.scale })?;
+                                s.glass.set_opacity(sample.glass_opacity)?;
+                                let _ = s.set_quick_visual(&cx, Some(sample.frame));
                                 self.quick_tx = Some(tx);
                             }
                             Ok(s)
@@ -950,19 +1060,29 @@ impl Overlay {
                 (Some(s), None) => {
                     if idx == 0 && matches!(s.what, What::Quick(_)) && st.cfg.custom.quick_container_anim && !motion.reduced {
                         let now = Instant::now();
-                        if let Some(tx) = self.quick_tx.as_mut().filter(|t| t.floating) {
+                        let (anchor_rect, anchor_r) = resolve_quick_anchor_from(&self.bar, self.quick_anchor, st, s.rect);
+                        let panel_r = views::radius(st, &s.what, (s.rect.w, s.rect.h));
+                        let tx = if let Some(tx) = self.quick_tx.as_mut().filter(|t| t.floating) {
+                            tx.update_rects(anchor_rect, s.rect, anchor_r, panel_r);
                             if tx.open {
                                 tx.set_open(false, motion, now);
                             }
+                            tx
                         } else {
-                            let anchor_rect = self.bar.iter().find(|b| b.0 == Island::Status).map(|b| b.1.rect).unwrap_or(s.rect);
-                            let anchor_r = views::radius(st, &What::Island(Island::Status), (anchor_rect.w, anchor_rect.h));
-                            let panel_r = views::radius(st, &s.what, (s.rect.w, s.rect.h));
-                            let mut tx = QuickTransition::new(anchor_rect, s.rect, anchor_r, panel_r, st.cfg.bar.edge, true, Motion { reduced: true, ..motion }, now);
-                            tx.set_open(false, motion, now);
-                            self.quick_tx = Some(tx);
-                        }
+                            let tx = QuickTransition::new_closing(anchor_rect, s.rect, anchor_r, panel_r, st.cfg.bar.edge, true, motion, now);
+                            let (ax, ay) = tx.anchor_uv();
+                            let _ = s.glass.set_anchor(ax, ay);
+                            self.quick_tx.insert(tx)
+                        };
+                        let sample = tx.sample(now, self.scale);
+                        let _ = s.glass.set_shape_direct(Shape { rect: px(sample.rect, self.scale), radius: sample.radius * self.scale });
+                        let _ = s.glass.set_opacity(sample.glass_opacity);
+                        let _ = s.set_quick_visual(&cx, Some(sample.frame));
                     } else {
+                        if idx == 0 && self.quick_tx.as_ref().is_some_and(|t| t.floating) {
+                            self.quick_tx = None;
+                            self.quick_anchor = None;
+                        }
                         let s = slot.take().unwrap();
                         note(match s.what {
                             What::StartFolder(_) => s.fold(motion, folder_icon),
@@ -1181,7 +1301,9 @@ impl Overlay {
             let r = px(r, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        for s in self.bar.iter().filter(|b| self.side.shows(b.0) && !(passive_pill && b.0 == Island::Pill)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
+        let pop_closing = self.quick_tx.as_ref().is_some_and(|t| t.floating && !t.open);
+        let pop_hit = self.pop.as_ref().filter(|_| !pop_closing);
+        for s in self.bar.iter().filter(|b| self.side.shows(b.0) && !(passive_pill && b.0 == Island::Pill)).map(|b| &b.1).chain([pop_hit, self.sheet.as_ref(), self.note.as_ref(), self.menu.as_ref()].into_iter().flatten()) {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * k) as i32));
         }
@@ -1709,6 +1831,7 @@ impl Overlay {
             || !self.fading_drags.is_empty()
             || self.shot_flight.is_some()
             || self.held.is_some()
+            || self.quick_tx.is_some()
             || self.target.iter().flatten().any(|f| f.at().is_some());
         let furthest = self.bar.iter().map(|b| self.seat(b.1.rect).far()).fold(self.depth, f32::max);
         let rest = (!open).then(|| ((furthest + REACH) * self.scale).ceil() as i32);
@@ -1791,6 +1914,10 @@ impl Overlay {
         self.quick_tx.is_some()
     }
 
+    pub fn has_pop(&self) -> bool {
+        self.pop.is_some()
+    }
+
     pub fn has_active_thumbs(&self, now: Instant) -> bool {
         self.thumbs_at.is_none()
             && [&self.sheet, &self.pop, &self.cargo]
@@ -1799,13 +1926,14 @@ impl Overlay {
                 .any(|s| !s.page.out.thumbs.is_empty() && !s.glass.settled(now))
     }
 
-    /// Advance the interruptible Control Panel container transform, choreography & motion blur.
+    /// Advance the interruptible Control Panel container transform purely via GPU DirectComposition (zero D2D repaints).
     pub fn tick_quick(&mut self, st: &State, motion: Motion, now: Instant) -> bool {
         let Some(tx) = self.quick_tx.as_mut() else { return false };
         let settled = tx.settled(now);
         let sample = tx.sample(now, self.scale);
         let floating = tx.floating;
         let open = tx.open;
+        let anchor_rect = tx.anchor_rect;
         let scale = self.scale;
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale, lens: &self.lens };
         let target_surface = if floating {
@@ -1814,22 +1942,36 @@ impl Overlay {
             self.bar.iter_mut().find(|b| b.0 == Island::Status).map(|b| &mut b.1)
         };
         if let Some(s) = target_surface {
-            let _ = s.glass.move_to(Shape { rect: px(sample.rect, scale), radius: sample.radius * scale }, None);
+            let _ = s.glass.set_shape_direct(Shape { rect: px(sample.rect, scale), radius: sample.radius * scale });
+            if floating {
+                let _ = s.glass.set_opacity(if settled && open { 1.0 } else { sample.glass_opacity });
+            }
             if settled {
                 if open {
-                    let _ = s.paint_quick_frame(&cx, None, 0.0, 0.0);
+                    let _ = s.set_quick_visual(&cx, None);
                 }
             } else {
-                let (ms, bs) = if st.cfg.custom.quick_motion_blur { (sample.motion_sigma, sample.bridge_sigma) } else { (0.0, 0.0) };
-                let _ = s.paint_quick_frame(&cx, Some(sample.frame), ms, bs);
+                let _ = s.set_quick_visual(&cx, Some(sample.frame));
             }
         }
         if settled {
             self.quick_tx = None;
             if floating && !open {
+                self.quick_anchor = None;
                 if let Some(s) = self.pop.take() {
                     let _ = self.panels.Children().and_then(|c| c.Remove(&s.glass.root));
                 }
+                self.freshen();
+                self.mask(st);
+            } else if !floating && !open {
+                self.docked_quick_closing = None;
+                self.quick_anchor = None;
+                let grow = self.edge.anchor();
+                if let Some((_, s)) = self.bar.iter_mut().find(|b| b.0 == Island::Status) {
+                    let _ = s.glass.set_anchor(grow.0, grow.1);
+                    let _ = s.update(&cx, &What::Island(Island::Status), anchor_rect, views::topic::ALL, None);
+                }
+                self.freshen();
                 self.mask(st);
             }
             false
@@ -2015,5 +2157,14 @@ mod tests {
         assert_eq!(Side::of(Scene { news: true, middle: true, ..away }), Side::Pill);
         assert_eq!(Side::of(Scene { middle: true, ..away }), Side::Panel);
         assert!(Side::Pill.shows(Island::Pill) && !Side::Pill.shows(Island::Apps));
+    }
+    #[test]
+    fn dynamic_island_quick_always_floats() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.bar.floating_panels = false;
+        st.cfg.custom.dynamic_island = true;
+        assert!(floats(&st, &What::Quick(Quick::Main)));
+        assert_eq!(grows_from(&st, &What::Quick(Quick::Main)), None);
     }
 }

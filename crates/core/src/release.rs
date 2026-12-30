@@ -6,7 +6,7 @@ use std::fmt;
 /// Where releases come from.
 pub const REPO: &str = "wickkhang/smooth";
 /// Custom fork version (`major.minor.patch.custom`).
-pub const CUSTOM_VERSION: &str = "0.7.1.1";
+pub const CUSTOM_VERSION: &str = "0.7.1.2";
 /// The file of a release that is the program, for this processor. Older copies know the first name only.
 const FILE: &str = if cfg!(target_arch = "aarch64") { "smooth-arm64.exe" } else { "smooth.exe" };
 /// Nothing this program has a reason to be bigger than.

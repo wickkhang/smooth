@@ -6,6 +6,7 @@ pub mod agents;
 pub mod apps;
 pub mod ask;
 pub mod audio;
+pub mod backdrop; // custom: adaptive_pill
 pub mod badges;
 pub mod calendars;
 pub mod clipboard;

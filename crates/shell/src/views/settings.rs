@@ -485,6 +485,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "custom.eq_delay_ms",
             "custom.liquid_glass",
             "custom.liquid_glass_sheen",
+            "custom.adaptive_pill_text",
             "custom.fps_cap",
             "custom.quick_container_anim",
             "custom.quick_motion_blur",
@@ -1478,6 +1479,12 @@ fn custom(l: &mut List) {
             |c| c.custom.liquid_glass_sheen ^= true,
         );
     }
+    l.toggle(
+        "Adaptive pill text & icons",
+        "Automatically switch Dynamic Island text and icons between light and dark based on the background behind it",
+        cfg.custom.adaptive_pill_text,
+        |c| c.custom.adaptive_pill_text ^= true,
+    );
 
     l.section("Motion & Animations");
     l.pick(
