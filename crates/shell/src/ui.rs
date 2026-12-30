@@ -695,7 +695,7 @@ pub mod tests {
         State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None })
     }
     pub fn screen(h: f32) -> Ctx {
-        Ctx { apps: 0, monitor: 0, w: 1920.0, h }
+        Ctx { apps: 0, monitor: 0, w: 1920.0, h, alone: false }
     }
 
     #[test]

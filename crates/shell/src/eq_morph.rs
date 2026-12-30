@@ -103,7 +103,7 @@ pub fn resolve_media_mode(st: &State) -> MediaPillMode {
     if !t.playing
         || !st.cfg.custom.spotify_lyrics
         || !smooth_core::lyrics::is_spotify(&t.app)
-        || st.lyrics.is_none()
+        || st.spotify_lyrics.is_none()
     {
         return MediaPillMode::Metadata;
     }
@@ -395,6 +395,7 @@ mod tests {
             can_prev: true,
             can_seek: true,
             sources: 1,
+            source: None,
         });
         st
     }
@@ -407,7 +408,7 @@ mod tests {
         let mut st = make_state("Spotify.exe", true);
         assert_eq!(resolve_media_mode(&st), MediaPillMode::Metadata);
 
-        st.lyrics = Some(Arc::new(SyncedLyrics::default()));
+        st.spotify_lyrics = Some(Arc::new(SyncedLyrics::default()));
         assert_eq!(resolve_media_mode(&st), MediaPillMode::Metadata);
 
         st.lyric.interlude = true;

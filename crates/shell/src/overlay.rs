@@ -1967,7 +1967,7 @@ mod tests {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         for (edge, w, h) in [(Edge::Left, 1920.0, 1080.0), (Edge::Right, 1920.0, 1080.0), (Edge::Left, 1366.0, 768.0), (Edge::Right, 1080.0, 1920.0)] {
             let mut st = State::new(Default::default(), look);
-            let mut ctx = Ctx { apps: 0, monitor: 0, w, h };
+            let mut ctx = Ctx { apps: 0, monitor: 0, w, h, alone: false };
             st.cfg.bar.edge = edge;
             st.volume_until = Some(Instant::now() + Duration::from_secs(60));
             let place = |all: &[(Island, Rect)], i: Island| all.iter().find(|p| p.0 == i).map(|p| p.1).unwrap();

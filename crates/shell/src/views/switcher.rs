@@ -108,12 +108,12 @@ mod tests {
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
         for &(hwnd, id, minimized) in windows {
-            st.wins.push(smooth_platform::wins::Win { hwnd, title: "Files".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized, monitor: 0 });
+            st.wins.push(smooth_platform::wins::Win { hwnd, title: "Files".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized, monitor: 0, size: (0, 0) });
             st.owner.insert(hwnd, id.into());
             st.switch.push(hwnd);
         }
         let st = &*st;
-        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0, alone: false };
         let (w, h) = size(st, ctx);
         let mut out = Out::default();
         let gfx = smooth_compose::Gfx::new().unwrap();
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn nine_windows_use_two_centered_rows_on_landscape_screens() {
         for (w, h) in [(1920.0, 1080.0), (1366.0, 768.0), (2560.0, 1440.0), (3840.0, 2160.0)] {
-            let ctx = Ctx { apps: 0, monitor: 0, w, h };
+            let ctx = Ctx { apps: 0, monitor: 0, w, h, alone: false };
             assert_eq!(grid(8, ctx).0, 4);
             let (cols, tw, th) = grid(9, ctx);
             assert_eq!(cols, 5);

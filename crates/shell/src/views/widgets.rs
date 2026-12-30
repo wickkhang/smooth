@@ -870,7 +870,7 @@ mod tests {
     #[test]
     fn limits_fit_the_last_warning_and_scroll_only_at_the_screen_edge() {
         let mut st = example();
-        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0, alone: false };
         let panel = What::Widget(Island::Ai);
         assert_eq!(size(&st, ctx, &panel).1, PAD * 2.0 + 34.0 + 210.0);
         for i in 1..=5 {
@@ -905,7 +905,7 @@ mod tests {
         let days: Vec<_> = (0..7).map(day).collect();
         st.weather = Some(Weather { at: (first, 0), temp: 1.0, feels: 1.0, wind: 1.0, humidity: 1.0, sky: Sky::Rain, day: true, air: None, hours: vec![], days });
         for (h, n) in [(1080.0, 7), (540.0, 6), (480.0, 4)] {
-            let ctx = Ctx { apps: 10, monitor: 1, w: 960.0, h };
+            let ctx = Ctx { apps: 10, monitor: 1, w: 960.0, h, alone: false };
             let (w, tall) = size(&st, ctx, &What::Weather);
             let days: Vec<_> = easel.draw(&st, ctx, (w, tall), |ui| draw(ui, &What::Weather)).spots.into_iter().filter(|s| matches!(s.act, Act::Forecast(_))).collect();
             assert_eq!(days.len(), n, "on {h}");
@@ -923,7 +923,7 @@ mod tests {
         }
         let what = What::Windows("Player".into());
         for (w, cols) in [(1920.0, 4), (1080.0, 4), (900.0, 3), (720.0, 2), (400.0, 1)] {
-            let ctx = Ctx { apps: 10, monitor: 1, w, h: 1920.0 };
+            let ctx = Ctx { apps: 10, monitor: 1, w, h: 1920.0, alone: false };
             for (edge, off) in [(Edge::Left, 12.0), (Edge::Right, w - 12.0 - 38.0)] {
                 st.cfg.bar.edge = edge;
                 let s = size(&st, ctx, &what);
@@ -933,7 +933,7 @@ mod tests {
             }
         }
         st.cfg.bar.edge = Edge::Bottom;
-        assert_eq!(size(&st, Ctx { apps: 10, monitor: 1, w: 720.0, h: 1280.0 }, &what).0, 4.0 * 236.0 + 20.0);
+        assert_eq!(size(&st, Ctx { apps: 10, monitor: 1, w: 720.0, h: 1280.0, alone: false }, &what).0, 4.0 * 236.0 + 20.0);
     }
 
     fn example() -> State {
